@@ -1,0 +1,153 @@
+name: Build Artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK and build tools
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config cmake
+          cargo install cargo-ndk
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache mobile C dependencies
+        id: cache-mobile-deps
+        uses: actions/cache@v4
+        with:
+          path: ~/dev/isomar-deps/prefix-android-arm64
+          key: mobile-deps-android-arm64-${{ hashFiles('scripts/deps/build-mobile-deps.sh') }}
+
+      - name: Build mobile C dependencies
+        if: steps.cache-mobile-deps.outputs.cache-hit != 'true'
+        run: scripts/deps/build-mobile-deps.sh android-arm64
+
+      - name: Build Android APK
+        run: scripts/android-build.sh debug arm64-v8a
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-android-arm64-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+
+  linux:
+    name: Linux Binary & Flatpak
+    runs-on: ubuntu-latest
+    container: fedora:44
+    steps:
+      - name: Tools
+        run: dnf install -y git gcc rust cargo gtk4-devel libadwaita-devel gettext p7zip-plugins adwaita-sans-fonts tar gzip
+
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p isomar
+
+      - name: Package Linux binary
+        run: |
+          mkdir -p dist
+          cp target/release/isomar dist/
+          tar -czf isomar-linux-x86_64.tar.gz -C dist isomar
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-linux-x86_64
+          path: isomar-linux-x86_64.tar.gz
+
+  windows:
+    name: Windows Executable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-gtk4
+            mingw-w64-x86_64-libadwaita
+            mingw-w64-x86_64-gettext
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-rust
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows executable
+        run: cargo build --release -p isomar
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-windows-x86_64-exe
+          path: target/release/isomar.exe
+
+  macos:
+    name: macOS App
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install cairo pango gettext pkgconf xcodegen
+          rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust library
+        run: macos/scripts/build-rust.sh release
+
+      - name: Build macOS app
+        run: |
+          cd macos
+          xcodegen generate
+          xcodebuild -project Isomar.xcodeproj -scheme Isomar -configuration Release -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package macOS app
+        run: |
+          cd macos/DerivedData/Build/Products/Release
+          zip -r ../../../../../isomar-macos-arm64.zip Isomar.app
+
+      - name: Upload macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-macos-arm64
+          path: isomar-macos-arm64.zip

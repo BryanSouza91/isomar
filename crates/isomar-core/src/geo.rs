@@ -14,6 +14,12 @@ pub const MAX_LAT: f64 = 85.051_128_779_806_59;
 pub const TILE_SIZE: f64 = 256.0;
 
 const R_NM: f64 = EARTH_RADIUS_M / NM_M;
+/// WGS84 equatorial semi-major axis in metres.
+const WGS84_A: f64 = 6_378_137.0;
+/// WGS84 flattening.
+const WGS84_F: f64 = 1.0 / 298.257_223_563;
+/// WGS84 polar semi-minor axis in metres.
+const WGS84_B: f64 = WGS84_A * (1.0 - WGS84_F);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatLon {
@@ -83,6 +89,138 @@ impl LatLon {
         let dist = (dp * dp + q * q * dl * dl).sqrt() * R_NM;
         let brg = normalize_bearing(dl.atan2(dpsi).to_degrees());
         (dist, brg)
+    }
+
+    /// Distance (nm) and initial true bearing (degrees) along the WGS84
+    /// ellipsoidal geodesic to `to` (Vincenty inverse, with spherical fallback
+    /// for nearly antipodal points).
+    pub fn geodesic_to(&self, to: &LatLon) -> (f64, f64) {
+        if (self.lat - to.lat).abs() < 1e-12 && normalize_lon(self.lon - to.lon).abs() < 1e-12 {
+            return (0.0, 0.0);
+        }
+        let u1 = ((1.0 - WGS84_F) * self.lat.to_radians().tan()).atan();
+        let u2 = ((1.0 - WGS84_F) * to.lat.to_radians().tan()).atan();
+        let (sin_u1, cos_u1) = u1.sin_cos();
+        let (sin_u2, cos_u2) = u2.sin_cos();
+        let l = (to.lon - self.lon).to_radians();
+
+        let mut lam = l;
+        let mut sin_sigma = 0.0;
+        let mut cos_sigma = 0.0;
+        let mut sigma = 0.0;
+        let mut cos_sq_alpha = 0.0;
+        let mut cos_2sigma_m = 0.0;
+        let mut converged = false;
+
+        for _ in 0..200 {
+            let (sin_lam, cos_lam) = lam.sin_cos();
+            let a = cos_u2 * sin_lam;
+            let b = cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lam;
+            sin_sigma = (a * a + b * b).sqrt();
+            if sin_sigma == 0.0 {
+                return (0.0, 0.0);
+            }
+            cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_lam;
+            sigma = sin_sigma.atan2(cos_sigma);
+            let sin_alpha = cos_u1 * cos_u2 * sin_lam / sin_sigma;
+            cos_sq_alpha = 1.0 - sin_alpha * sin_alpha;
+            cos_2sigma_m = if cos_sq_alpha != 0.0 { cos_sigma - 2.0 * sin_u1 * sin_u2 / cos_sq_alpha } else { 0.0 };
+            let c = WGS84_F / 16.0 * cos_sq_alpha * (4.0 + WGS84_F * (4.0 - 3.0 * cos_sq_alpha));
+            let prev = lam;
+            lam = l
+                + (1.0 - c)
+                    * WGS84_F
+                    * sin_alpha
+                    * (sigma + c * sin_sigma * (cos_2sigma_m + c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)));
+            if (lam - prev).abs() <= 1e-12 {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return (self.distance_nm(to), self.bearing_to(to));
+        }
+
+        let u_sq = cos_sq_alpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B);
+        let big_a = 1.0 + u_sq / 16384.0 * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)));
+        let big_b = u_sq / 1024.0 * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)));
+        let delta_sigma = big_b
+            * sin_sigma
+            * (cos_2sigma_m
+                + big_b / 4.0
+                    * (cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+                        - big_b / 6.0 * cos_2sigma_m * (-3.0 + 4.0 * sin_sigma * sin_sigma) * (-3.0 + 4.0 * cos_2sigma_m * cos_2sigma_m)));
+        let s_m = WGS84_B * big_a * (sigma - delta_sigma);
+        let (sin_lam, cos_lam) = lam.sin_cos();
+        let alpha1 = (cos_u2 * sin_lam).atan2(cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lam);
+        (s_m / NM_M, normalize_bearing(alpha1.to_degrees()))
+    }
+
+    /// Destination reached from `self` along a WGS84 geodesic starting at
+    /// `bearing_deg` for `distance_nm` (Vincenty direct).
+    pub fn geodesic_destination(&self, bearing_deg: f64, distance_nm: f64) -> LatLon {
+        if distance_nm.abs() < 1e-12 {
+            return *self;
+        }
+        let s = distance_nm * NM_M;
+        let (sin_a1, cos_a1) = bearing_deg.to_radians().sin_cos();
+        let tan_u1 = (1.0 - WGS84_F) * self.lat.to_radians().tan();
+        let cos_u1 = 1.0 / (1.0 + tan_u1 * tan_u1).sqrt();
+        let sin_u1 = tan_u1 * cos_u1;
+
+        let sigma1 = tan_u1.atan2(cos_a1);
+        let sin_alpha = cos_u1 * sin_a1;
+        let cos_sq_alpha = 1.0 - sin_alpha * sin_alpha;
+        let u_sq = cos_sq_alpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B);
+        let big_a = 1.0 + u_sq / 16384.0 * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)));
+        let big_b = u_sq / 1024.0 * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)));
+
+        let mut sigma = s / (WGS84_B * big_a);
+        let mut sin_sigma = 0.0;
+        let mut cos_sigma = 0.0;
+        let mut cos_2sigma_m = 0.0;
+        for _ in 0..200 {
+            cos_2sigma_m = (2.0 * sigma1 + sigma).cos();
+            (sin_sigma, cos_sigma) = sigma.sin_cos();
+            let delta_sigma = big_b
+                * sin_sigma
+                * (cos_2sigma_m
+                    + big_b / 4.0
+                        * (cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+                            - big_b / 6.0 * cos_2sigma_m * (-3.0 + 4.0 * sin_sigma * sin_sigma) * (-3.0 + 4.0 * cos_2sigma_m * cos_2sigma_m)));
+            let prev = sigma;
+            sigma = s / (WGS84_B * big_a) + delta_sigma;
+            if (sigma - prev).abs() <= 1e-12 {
+                break;
+            }
+        }
+        let x = sin_u1 * sin_sigma - cos_u1 * cos_sigma * cos_a1;
+        let lat2 = (sin_u1 * cos_sigma + cos_u1 * sin_sigma * cos_a1).atan2((1.0 - WGS84_F) * (sin_alpha * sin_alpha + x * x).sqrt());
+        let lam = (sin_sigma * sin_a1).atan2(cos_u1 * cos_sigma - sin_u1 * sin_sigma * cos_a1);
+        let c = WGS84_F / 16.0 * cos_sq_alpha * (4.0 + WGS84_F * (4.0 - 3.0 * cos_sq_alpha));
+        let l = lam
+            - (1.0 - c)
+                * WGS84_F
+                * sin_alpha
+                * (sigma + c * sin_sigma * (cos_2sigma_m + c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)));
+        LatLon::new(lat2.to_degrees(), normalize_lon(self.lon + l.to_degrees()))
+    }
+
+    /// Waypoints along the WGS84 geodesic to `to`, spaced at most `max_leg_nm`
+    /// apart (always including `self` and `to`).
+    pub fn geodesic_waypoints(&self, to: &LatLon, max_leg_nm: f64) -> Vec<LatLon> {
+        let (dist_nm, brg) = self.geodesic_to(to);
+        if max_leg_nm <= 0.0 || dist_nm <= max_leg_nm {
+            return vec![*self, *to];
+        }
+        let n = (dist_nm / max_leg_nm).ceil() as usize;
+        let mut pts = Vec::with_capacity(n + 1);
+        pts.push(*self);
+        for i in 1..n {
+            pts.push(self.geodesic_destination(brg, dist_nm * (i as f64) / (n as f64)));
+        }
+        pts.push(*to);
+        pts
     }
 }
 
@@ -383,5 +521,36 @@ mod tests {
         assert_eq!(format_lat(48.39), "48°23.400′N");
         assert_eq!(format_lon(-4.49), "004°29.400′W");
         assert_eq!(format_lat(-0.0166667), "00°01.000′S");
+    }
+
+    #[test]
+    fn wgs84_geodesic_inverse_direct_roundtrip() {
+        // Brest to New York (~2990 nm transatlantic ocean leg)
+        let brest = LatLon::new(48.39, -4.49);
+        let nyc = LatLon::new(40.7128, -74.0060);
+        let (dist_nm, brg) = brest.geodesic_to(&nyc);
+        let (rhumb_nm, _) = brest.rhumb_to(&nyc);
+        // Geodesic must be noticeably shorter than rhumb line on a transatlantic leg
+        assert!(dist_nm < rhumb_nm - 50.0, "geodesic={dist_nm}, rhumb={rhumb_nm}");
+        // Direct from inverse should land within a few metres of NYC
+        let landed = brest.geodesic_destination(brg, dist_nm);
+        assert!(landed.distance_nm(&nyc) < 0.001, "landed={landed:?}");
+    }
+
+    #[test]
+    fn wgs84_geodesic_waypoints_follow_great_circle_arc() {
+        let brest = LatLon::new(48.39, -4.49);
+        let nyc = LatLon::new(40.7128, -74.0060);
+        let pts = brest.geodesic_waypoints(&nyc, 250.0);
+        assert!(pts.len() >= 12);
+        assert_eq!(pts.first().copied(), Some(brest));
+        assert_eq!(pts.last().copied(), Some(nyc));
+        // Mid-Atlantic geodesic bows north of Brest (48.39 N)
+        let max_lat = pts.iter().map(|p| p.lat).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_lat > 50.0, "expected great-circle arc north of 50N, got {max_lat}");
+        for w in pts.windows(2) {
+            let (d, _) = w[0].geodesic_to(&w[1]);
+            assert!(d <= 250.5, "leg too long: {d}");
+        }
     }
 }

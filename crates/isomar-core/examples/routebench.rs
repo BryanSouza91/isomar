@@ -184,6 +184,16 @@ fn main() {
         settings.allow_hold = std::env::var_os("BENCH_NO_HOLD").is_none();
         println!("  currents         peak {peak:.1} kn along the way, legs of {} min, holds {}", settings.step_minutes, if settings.allow_hold { "on" } else { "off" });
     }
+    let bench_weights = match std::env::var("BENCH_WEIGHTS").ok().as_deref() {
+        Some("fastest") => Some(("fastest", Weights::fastest())),
+        Some("comfortable") => Some(("comfortable", Weights::comfortable())),
+        Some("sailing") => Some(("sailing", Weights::sailing())),
+        _ => None,
+    };
+    if let Some((label, w)) = &bench_weights {
+        settings.weights = Some(w.clone());
+        println!("  weights          {label}");
+    }
     let mut result = Vec::new();
 
     if mode == "route" || mode == "both" {
@@ -191,9 +201,17 @@ fn main() {
             let t = Instant::now();
             match isochrone::explore(start, dest, now, &polar, &env, &land, &settings, None) {
                 Ok(ex) => {
-                    println!("  explore #{rep}       {} ({} fronts, {} tree nodes, widest {}, {})", ms(t), ex.fronts.len(), ex.tree.len(), ex.fronts.iter().map(Vec::len).max().unwrap_or(0), summary(&ex));
+                    let cost_note = match (&ex.arrived, &bench_weights) {
+                        (Some(r), Some((_, w))) => {
+                            let st = isomar_core::routing::stats::Stats::of(&r.nodes);
+                            let m = window::measure(&r.nodes, &st, &env, w, now);
+                            format!(", cost {:.1}h", window::cost(&m, w))
+                        }
+                        _ => String::new(),
+                    };
+                    println!("  explore #{rep}       {} ({} fronts, {} tree nodes, widest {}, {}{})", ms(t), ex.fronts.len(), ex.tree.len(), ex.fronts.iter().map(Vec::len).max().unwrap_or(0), summary(&ex), cost_note);
                     if rep == 0 {
-                        result.push(summary(&ex));
+                        result.push(format!("{}{}", summary(&ex), cost_note));
                     }
                 }
                 Err(e) => println!("  explore #{rep}       {} failed: {e}", ms(t)),

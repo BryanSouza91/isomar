@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 pub const MAX_WEIGHT: f64 = 4.0;
 
 /// Hours a tack or gybe costs at a weight of 1.
-const HOURS_PER_MANOEUVRE: f64 = 0.5;
+pub(crate) const HOURS_PER_MANOEUVRE: f64 = 0.5;
 
 /// A passage the forecast ends before is costed only if it made at least
 /// this share of the way good: from less, the estimate says little.
