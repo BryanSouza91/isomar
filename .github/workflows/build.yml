@@ -1,0 +1,192 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android NDK and build tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config cmake
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache mobile C dependencies
+        id: cache-mobile-deps
+        uses: actions/cache@v4
+        with:
+          path: ~/dev/isomar-deps/prefix-android-arm64
+          key: mobile-deps-android-arm64-${{ hashFiles('scripts/deps/build-mobile-deps.sh') }}
+
+      - name: Build mobile C dependencies
+        if: steps.cache-mobile-deps.outputs.cache-hit != 'true'
+        run: scripts/deps/build-mobile-deps.sh android-arm64
+
+      - name: Build Android APK
+        id: build-apk
+        env:
+          KEYSTORE_B64: ${{ secrets.ISOMAR_ANDROID_KEYSTORE_BASE64 }}
+          ISOMAR_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ISOMAR_ANDROID_KEYSTORE_PASSWORD }}
+          ISOMAR_ANDROID_KEY_ALIAS: ${{ secrets.ISOMAR_ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$ISOMAR_ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.p12"
+            export ISOMAR_ANDROID_KEYSTORE="$RUNNER_TEMP/release.p12"
+            PROFILE=release
+          else
+            PROFILE=debug
+          fi
+          echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
+          scripts/android-build.sh "$PROFILE" arm64-v8a
+          cp android/app/build/outputs/apk/"$PROFILE"/*.apk "isomar-android-arm64-${PROFILE}.apk"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-android-arm64-apk
+          path: isomar-android-arm64-*.apk
+
+  linux:
+    name: Linux Binary
+    runs-on: ubuntu-latest
+    container: fedora:44
+    steps:
+      - name: Tools
+        run: dnf install -y git gcc rust cargo gtk4-devel libadwaita-devel gettext p7zip-plugins adwaita-sans-fonts tar gzip
+
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p isomar
+
+      - name: Package Linux binary
+        run: |
+          mkdir -p dist
+          cp target/release/isomar data/eu._6px.isomar.desktop COPYING dist/
+          tar -czf isomar-linux-x86_64.tar.gz -C dist .
+
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-linux-x86_64
+          path: isomar-linux-x86_64.tar.gz
+
+  windows:
+    name: Windows Executable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-gtk4
+            mingw-w64-x86_64-libadwaita
+            mingw-w64-x86_64-gettext
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-rust
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows executable
+        run: cargo build --release -p isomar
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-windows-x86_64-exe
+          path: target/release/isomar.exe
+
+  macos:
+    name: macOS App
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install cairo pango gettext pkgconf xcodegen
+          rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust library
+        run: macos/scripts/build-rust.sh release
+
+      - name: Build macOS app
+        run: |
+          cd macos
+          xcodegen generate
+          xcodebuild -project Isomar.xcodeproj -scheme Isomar -configuration Release -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package macOS app
+        run: |
+          cd macos/DerivedData/Build/Products/Release
+          zip -r ../../../../../isomar-macos-arm64.zip Isomar.app
+
+      - name: Upload macOS app
+        uses: actions/upload-artifact@v4
+        with:
+          name: isomar-macos-arm64
+          path: isomar-macos-arm64.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [android, linux, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*
+
