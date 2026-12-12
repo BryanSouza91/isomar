@@ -209,6 +209,8 @@ pub struct Settings {
     /// A point may wait where it is for the stream to turn (`HOLD_*`): on when the passage has
     /// currents. Waiting at the start is what the departure scan is for, so not in the first hour.
     pub allow_hold: bool,
+    /// Optional passage-cost weights used to steer away from waves, strong wind, upwind, engine, and manoeuvres.
+    pub weights: Option<super::window::Weights>,
 }
 
 /// A hold is tried only where the stream runs at least this fast...
@@ -236,6 +238,7 @@ impl Default for Settings {
             prune: Prune::FarthestFromStart,
             behind_share: 0.35,
             allow_hold: false,
+            weights: None,
         }
     }
 }
@@ -451,6 +454,46 @@ struct Cand {
     twd: f64,
     motor: bool,
     cur: (f64, f64),
+    penalty: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn leg_penalty(
+    w: &super::window::Weights,
+    dt_h: f64,
+    twa: f64,
+    tws: f64,
+    motor: bool,
+    wave_m: Option<f64>,
+    gust_kn: Option<f64>,
+    manoeuvre: bool,
+) -> f64 {
+    let mut p = 0.0;
+    if !motor && twa < 60.0 && w.upwind > 0.0 {
+        p += w.upwind * dt_h;
+    }
+    if motor && w.engine > 0.0 {
+        p += w.engine * dt_h;
+    }
+    if tws >= w.strong_wind_kn && w.strong_wind > 0.0 {
+        p += w.strong_wind * dt_h;
+    }
+    if let Some(g) = gust_kn
+        && g >= w.gust_kn
+        && w.gusts > 0.0
+    {
+        p += w.gusts * dt_h;
+    }
+    if let Some(h) = wave_m
+        && h >= w.wave_m
+        && w.waves > 0.0
+    {
+        p += w.waves * dt_h;
+    }
+    if manoeuvre && w.manoeuvres > 0.0 {
+        p += w.manoeuvres * super::window::HOURS_PER_MANOEUVRE;
+    }
+    p
 }
 
 impl Cand {
@@ -664,12 +707,12 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
     let approach = Approach { kn: s.motor_speed_kn.unwrap_or(APPROACH_KN), motor: s.motor_speed_kn.is_some() };
 
     // Nodes accepted so far; the first is the start, then the way out.
-    let mut nodes: Vec<Cand> = vec![Cand { pos: start, parent: usize::MAX, secs: 0.0, cog: start.bearing_to(&dest), sog: 0.0, heading: start.bearing_to(&dest), tws: 0.0, twd: 0.0, motor: false, cur: (0.0, 0.0) }];
+    let mut nodes: Vec<Cand> = vec![Cand { pos: start, parent: usize::MAX, secs: 0.0, cog: start.bearing_to(&dest), sog: 0.0, heading: start.bearing_to(&dest), tws: 0.0, twd: 0.0, motor: false, cur: (0.0, 0.0), penalty: 0.0 }];
     for p in &out[1..] {
         let last = &nodes[nodes.len() - 1];
         let cog = last.pos.bearing_to(p);
         let secs = last.secs + last.pos.distance_nm(p) / approach.kn * 3600.0;
-        nodes.push(Cand { pos: *p, parent: nodes.len() - 1, secs, cog, sog: approach.kn, heading: cog, tws: 0.0, twd: 0.0, motor: approach.motor, cur: (0.0, 0.0) });
+        nodes.push(Cand { pos: *p, parent: nodes.len() - 1, secs, cog, sog: approach.kn, heading: cog, tws: 0.0, twd: 0.0, motor: approach.motor, cur: (0.0, 0.0), penalty: 0.0 });
     }
     let lead_s = nodes[nodes.len() - 1].secs;
     let mut front: Vec<usize> = vec![nodes.len() - 1];
@@ -677,6 +720,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
     let mut fronts: Vec<Vec<usize>> = Vec::new();
     let mut front_joins: Vec<Vec<bool>> = Vec::new();
     let mut arrived = None;
+    let mut best_cost = f64::INFINITY;
     let mut horizon = None;
     let mut stalled = false;
     let mut max_steps = (s.max_hours * 3600.0 / dt_s).ceil() as usize;
@@ -695,6 +739,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
     let grid = Grid::new(s.cell_nm, (from.lat + goal.lat) / 2.0);
     // The step at which each cell was first reached.
     let mut visited: CellMap<usize> = CellMap::default();
+    let mut visited_cost: CellMap<f64> = CellMap::default();
     let mut edge: BTreeSet<Cell> = BTreeSet::new();
     // Whether the middle of a cell is land, as the edge asks.
     let mut sea_land: CellMap<bool> = CellMap::default();
@@ -753,6 +798,10 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                     return out.into_iter();
                 }
                 let (ce, cn) = c0;
+                let dt_h = dt_s / 3600.0;
+                let weights = s.weights.as_ref();
+                let wave_0 = weights.filter(|w| w.waves > 0.0).and_then(|_| env.wave_height(&node.pos, t));
+                let gust_0 = weights.filter(|w| w.gusts > 0.0).and_then(|_| env.gust(&node.pos, t));
                 // The leg again with the current met halfway along it, which differs from the start's in a
                 // race a mile or two wide or where the stream turns within the leg.
                 let lat_sc = node.pos.lat.to_radians().sin_cos();
@@ -772,6 +821,24 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                     let pos = node.pos.destination_by(lat_sc, east / sog, north / sog, sog * dt_s / 3600.0);
                     Cand { pos, cog: normalize_bearing(east.atan2(north).to_degrees()), sog, cur: (me, mn), ..c }
                 };
+                let with_penalty = |mut c: Cand, twa: f64| -> Cand {
+                    if let Some(w) = weights {
+                        let manoeuvre = node.parent != usize::MAX
+                            && !node.motor
+                            && !c.motor
+                            && tws > 0.5
+                            && node.tws > 0.5
+                            && {
+                                let prev = ((node.heading - node.twd + 540.0) % 360.0) - 180.0;
+                                let cur = ((c.heading - twd + 540.0) % 360.0) - 180.0;
+                                prev * cur < 0.0
+                            };
+                        let wave_m = if w.waves > 0.0 { env.wave_height(&c.pos, t_mid).or(wave_0) } else { None };
+                        let gust_kn = if w.gusts > 0.0 { env.gust(&c.pos, t_mid).or(gust_0) } else { None };
+                        c.penalty = node.penalty + leg_penalty(w, dt_h, twa, tws, c.motor, wave_m, gust_kn, manoeuvre);
+                    }
+                    c
+                };
                 let bearing = aim(&node.pos);
                 let at_wind = polar.at_wind(tws);
                 let (sb, cb) = bearing.to_radians().sin_cos();
@@ -784,7 +851,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                 };
                 // The legs left out, with how far each ends from the goal: the nearest that may be sailed
                 // still counts for the leader and the nearest of all, as it did before they were left out.
-                let mut left_out: Vec<(f64, Cand, (f64, f64))> = Vec::new();
+                let mut left_out: Vec<(f64, Cand, (f64, f64), f64)> = Vec::new();
                 for (k, &(sk, ck)) in (-half..=last).zip(&turns) {
                     let heading = normalize_bearing(bearing + k as f64 * s.heading_step_deg);
                     let twa = angle_between(twd, heading);
@@ -808,19 +875,19 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                     let pos = node.pos.destination_by(lat_sc, east / sog, north / sog, sog * dt_s / 3600.0);
                     // Non-negative floats order as their bits do.
                     fastest_leg.fetch_max(sog.to_bits(), Ordering::Relaxed);
-                    let cand = Cand { pos, parent: pi, secs: node.secs + dt_s, cog, sog, heading, tws, twd, motor, cur: c0 };
+                    let cand = Cand { pos, parent: pi, secs: node.secs + dt_s, cog, sog, heading, tws, twd, motor, cur: c0, penalty: node.penalty };
                     if behind(&node.pos, own, &pos) {
-                        left_out.push((to_goal(&pos), cand, water));
+                        left_out.push((to_goal(&pos), cand, water, twa));
                         continue;
                     }
                     let cand = mid_leg(cand, water);
                     if cand.sog >= 0.1 && open(&cand.pos) {
-                        out.push(cand);
+                        out.push(with_penalty(cand, twa));
                     }
                 }
                 left_out.sort_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some(c) = left_out.into_iter().map(|(_, c, water)| mid_leg(c, water)).find(|c| c.sog >= 0.1 && open(&c.pos)) {
-                    out.push(c);
+                if let Some((c, twa)) = left_out.into_iter().map(|(_, c, water, twa)| (mid_leg(c, water), twa)).find(|(c, _)| c.sog >= 0.1 && open(&c.pos)) {
+                    out.push(with_penalty(c, twa));
                 }
                 // Waiting for the stream: the point stays put for a leg, the boat heading into the stream
                 // and stemming it, where it can.
@@ -831,7 +898,8 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                         let best = s.motor_speed_kn.map_or(sail, |m| sail.max(m));
                         if best >= c_kn + HOLD_MARGIN_KN {
                             let into = normalize_bearing(crate::geo::set_of(ce, cn) + 180.0);
-                            out.push(Cand { pos: node.pos, parent: pi, secs: node.secs + dt_s, cog: into, sog: 0.0, heading: into, tws, twd, motor: false, cur: c0 });
+                            let hold_penalty = node.penalty + weights.map_or(0.0, |w| w.holding * dt_h);
+                            out.push(Cand { pos: node.pos, parent: pi, secs: node.secs + dt_s, cog: into, sog: 0.0, heading: into, tws, twd, motor: false, cur: c0, penalty: hold_penalty });
                         }
                     }
                 }
@@ -849,22 +917,29 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
             break;
         }
 
-        // Did any leg pass the destination? Take the earliest arrival.
-        let mut arrival: Option<(f64, usize)> = None;
+        // Did any leg pass the destination? Take the lowest-cost arrival.
+        let mut arrival: Option<(f64, f64, usize)> = None;
         for (ci, c) in candidates.iter().enumerate() {
             let p = &nodes[c.parent];
             if distance_to_segment_nm(&p.pos, &c.pos, &goal) <= s.arrival_nm {
                 let leg = p.pos.distance_nm(&c.pos).max(1e-9);
                 let frac = (p.pos.distance_nm(&goal) / leg).clamp(0.0, 1.0);
                 let t = p.secs + frac * dt_s;
-                if arrival.is_none_or(|(bt, _)| t < bt) {
-                    arrival = Some((t, ci));
+                let cost = t + c.penalty * 3600.0;
+                if cost < best_cost && arrival.is_none_or(|(bc, _, _)| cost < bc) {
+                    arrival = Some((cost, t, ci));
                 }
             }
         }
-        if let Some((t, ci)) = arrival {
+        if let Some((cost, t, ci)) = arrival {
             let c = candidates[ci].clone();
-            arrived = Some(build_result(&nodes, c, t, &into, approach, depart, direct_nm, std::mem::take(&mut isochrones)));
+            best_cost = cost;
+            arrived = Some(build_result(&nodes, c, t, &into, approach, depart, direct_nm, isochrones.clone()));
+            if s.weights.is_none() {
+                break;
+            }
+        }
+        if arrived.is_some() && lead_s + (step as f64) * dt_s >= best_cost {
             break;
         }
 
@@ -887,23 +962,37 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
         let mut best: BTreeMap<Cell, (f64, usize)> = BTreeMap::new();
         for (ci, c) in candidates.iter().enumerate() {
             let cell = grid.cell(&c.pos);
+            let cand_cost = c.secs + c.penalty * 3600.0;
             // A point on the edge may stay in its cell: in light wind a leg
             // can be shorter than a cell, and the front must still creep on.
-            if visited.contains_key(&cell) && !(edge.contains(&cell) && cell == grid.cell(&nodes[c.parent].pos)) {
+            let blocked_by_visited = if s.weights.is_some() {
+                visited_cost.get(&cell).is_some_and(|&prev| prev <= cand_cost)
+            } else {
+                visited.contains_key(&cell)
+            };
+            if blocked_by_visited && !(edge.contains(&cell) && cell == grid.cell(&nodes[c.parent].pos)) {
                 continue;
             }
             // Smaller scores win.
-            let score = match s.prune {
+            let spatial = match s.prune {
                 Prune::ClosestToDestination => remaining[ci],
                 Prune::FarthestFromStart => -reached[ci],
             };
+            let score = spatial + c.penalty * 6.0;
             let slot = best.entry(cell).or_insert((score, ci));
             if score < slot.0 {
                 *slot = (score, ci);
             }
         }
-        for &cell in best.keys() {
+        for (&cell, &(_, ci)) in &best {
             visited.entry(cell).or_insert(step);
+            if s.weights.is_some() {
+                let cost = candidates[ci].secs + candidates[ci].penalty * 3600.0;
+                let entry = visited_cost.entry(cell).or_insert(cost);
+                if cost < *entry {
+                    *entry = cost;
+                }
+            }
         }
         // Cells that no point happened to land in but that are surrounded
         // by reached ones are behind too.
@@ -1544,5 +1633,47 @@ mod tests {
         // v = -7.7 m/s blows towards the south, so it is a 15 kn north wind.
         assert!((kn - 15.0).abs() < 0.01 && from.abs() < 0.01 || (from - 360.0).abs() < 0.01, "{kn} {from}");
         assert!(StoreEnv(&store).wind(&LatLon::new(10.0, 0.0), t0()).is_none());
+    }
+
+    #[test]
+    fn comfortable_weights_steer_around_high_waves() {
+        struct WavePatchEnv;
+        impl Environment for WavePatchEnv {
+            fn wind(&self, _pos: &LatLon, _at: DateTime<Utc>) -> Option<(f64, f64)> {
+                Some((15.0, 0.0))
+            }
+            fn has_wind(&self, _pos: &LatLon, _at: DateTime<Utc>) -> bool {
+                true
+            }
+            fn wave_height(&self, pos: &LatLon, _at: DateTime<Utc>) -> Option<f64> {
+                if pos.lat.abs() < 0.18 && pos.lon > 0.15 && pos.lon < 0.85 {
+                    Some(4.0)
+                } else {
+                    Some(0.5)
+                }
+            }
+        }
+        let start = LatLon::new(0.0, 0.0);
+        let dest = LatLon::new(0.0, 1.0);
+        let polar = Polar::generic_cruiser();
+        let fast = route(start, dest, t0(), &polar, &WavePatchEnv, &NoLand, &Settings {
+            step_minutes: 30.0,
+            cell_nm: 2.0,
+            arrival_nm: 3.0,
+            weights: None,
+            ..Settings::default()
+        }).expect("fastest route");
+        let comfy = route(start, dest, t0(), &polar, &WavePatchEnv, &NoLand, &Settings {
+            step_minutes: 30.0,
+            cell_nm: 2.0,
+            arrival_nm: 3.0,
+            weights: Some(crate::routing::window::Weights::comfortable()),
+            ..Settings::default()
+        }).expect("comfortable route");
+
+        let fast_max_lat = fast.nodes.iter().map(|n| n.pos.lat.abs()).fold(0.0_f64, f64::max);
+        let comfy_max_lat = comfy.nodes.iter().map(|n| n.pos.lat.abs()).fold(0.0_f64, f64::max);
+        assert!(fast_max_lat < 0.08, "expected fastest route to go straight, got {fast_max_lat}");
+        assert!(comfy_max_lat > fast_max_lat + 0.08, "expected comfortable route to steer around waves: comfy={comfy_max_lat}, fast={fast_max_lat}");
     }
 }

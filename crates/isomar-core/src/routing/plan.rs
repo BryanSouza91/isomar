@@ -31,49 +31,72 @@ const VERSION: u32 = 1;
 /// seen at, while a straight stretch is still one leg.
 pub const ROUTE_TOLERANCE_NM: f64 = 0.1;
 
+/// Legs longer than this (nautical miles) are subdivided along the WGS84
+/// geodesic so ocean passages follow true great-circle arcs.
+pub const OCEAN_LEG_NM: f64 = 300.0;
+
 /// The points of `nodes` to save as a route: every tack and gybe, and enough of the
 /// bends between them that no part of the path is more than `tol_nm` from the route. A
 /// leg that would touch `land` is split where the path strays furthest from it, so the
-/// route crosses land only where the path did (which is nowhere).
+/// route crosses land only where the path did (which is nowhere). Ocean legs longer
+/// than [`OCEAN_LEG_NM`] are subdivided along the WGS84 geodesic.
 pub fn route_points(nodes: &[Node], land: Option<&dyn Land>, tol_nm: f64) -> Vec<LatLon> {
     let n = nodes.len();
-    if n < 3 {
-        return nodes.iter().map(|x| x.pos).collect();
-    }
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-    // Leg `i` runs from node `i - 1`; where the wind changes side the vertex is at its start.
-    let mut side: Option<f64> = None;
-    for i in 1..n {
-        let b = &nodes[i];
-        if b.motoring || b.time <= nodes[i - 1].time {
-            continue;
-        }
-        let angle = signed_angle(b.twd, b.heading);
-        if angle.abs() > 5.0 && angle.abs() < 175.0 {
-            if side.is_some_and(|before| before.signum() != angle.signum()) {
-                keep[i - 1] = true;
+    let base: Vec<LatLon> = if n < 3 {
+        nodes.iter().map(|x| x.pos).collect()
+    } else {
+        let mut keep = vec![false; n];
+        keep[0] = true;
+        keep[n - 1] = true;
+        // Leg `i` runs from node `i - 1`; where the wind changes side the vertex is at its start.
+        let mut side: Option<f64> = None;
+        for i in 1..n {
+            let b = &nodes[i];
+            if b.motoring || b.time <= nodes[i - 1].time {
+                continue;
             }
-            side = Some(angle);
+            let angle = signed_angle(b.twd, b.heading);
+            if angle.abs() > 5.0 && angle.abs() < 175.0 {
+                if side.is_some_and(|before| before.signum() != angle.signum()) {
+                    keep[i - 1] = true;
+                }
+                side = Some(angle);
+            }
         }
+        let fixed: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+        let mut spans: Vec<(usize, usize)> = fixed.windows(2).map(|w| (w[0], w[1])).collect();
+        while let Some((a, b)) = spans.pop() {
+            if b - a < 2 {
+                continue;
+            }
+            let (pa, pb) = (nodes[a].pos, nodes[b].pos);
+            let (far, dev) = (a + 1..b).map(|i| (i, distance_to_segment_nm(&pa, &pb, &nodes[i].pos))).max_by(|x, y| x.1.total_cmp(&y.1)).expect("a span has a point inside");
+            if dev <= tol_nm && !land.is_some_and(|l| l.blocked(&pa, &pb)) {
+                continue;
+            }
+            keep[far] = true;
+            spans.push((a, far));
+            spans.push((far, b));
+        }
+        (0..n).filter(|&i| keep[i]).map(|i| nodes[i].pos).collect()
+    };
+    if base.len() < 2 {
+        return base;
     }
-    let fixed: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
-    let mut spans: Vec<(usize, usize)> = fixed.windows(2).map(|w| (w[0], w[1])).collect();
-    while let Some((a, b)) = spans.pop() {
-        if b - a < 2 {
-            continue;
+    let mut out = Vec::with_capacity(base.len());
+    out.push(base[0]);
+    for w in base.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a.geodesic_to(&b).0 > OCEAN_LEG_NM {
+            let arc = a.geodesic_waypoints(&b, OCEAN_LEG_NM);
+            if !land.is_some_and(|l| arc.windows(2).any(|s| l.blocked(&s[0], &s[1]))) {
+                out.extend_from_slice(&arc[1..]);
+                continue;
+            }
         }
-        let (pa, pb) = (nodes[a].pos, nodes[b].pos);
-        let (far, dev) = (a + 1..b).map(|i| (i, distance_to_segment_nm(&pa, &pb, &nodes[i].pos))).max_by(|x, y| x.1.total_cmp(&y.1)).expect("a span has a point inside");
-        if dev <= tol_nm && !land.is_some_and(|l| l.blocked(&pa, &pb)) {
-            continue;
-        }
-        keep[far] = true;
-        spans.push((a, far));
-        spans.push((far, b));
+        out.push(b);
     }
-    (0..n).filter(|&i| keep[i]).map(|i| nodes[i].pos).collect()
+    out
 }
 
 /// When a plan leaves and ends, kept beside its blob so a list of routes need not read the plan.
@@ -521,5 +544,18 @@ mod tests {
         assert_eq!(without.len(), 2, "a wide tolerance takes the shortcut");
         assert!(with.len() > 2);
         assert!(!with.windows(2).any(|w| land.blocked(&w[0], &w[1])), "no leg of the route touches the rock");
+    }
+
+    #[test]
+    fn ocean_leg_is_subdivided_along_wgs84_geodesic() {
+        let path = vec![node(48.39, -4.49, 0), node(40.7128, -74.0060, 400)];
+        let pts = route_points(&path, None, ROUTE_TOLERANCE_NM);
+        assert!(pts.len() >= 10, "expected ocean leg to be subdivided, got {}", pts.len());
+        assert_eq!(pts.first().copied(), Some(path[0].pos));
+        assert_eq!(pts.last().copied(), Some(path[1].pos));
+        for w in pts.windows(2) {
+            let (d, _) = w[0].geodesic_to(&w[1]);
+            assert!(d <= OCEAN_LEG_NM + 0.5, "sub-leg {d} nm exceeded OCEAN_LEG_NM");
+        }
     }
 }
