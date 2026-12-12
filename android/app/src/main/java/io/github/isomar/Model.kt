@@ -97,6 +97,8 @@ object Model {
     var error by mutableStateOf<ErrorRequest?>(null)
     /** A detail page asks to be opened at full height (an engine dialog), counted so each ask is new. */
     var expandRequests by mutableStateOf(0)
+    /** Incremented when a polar is imported so polar selectors reload their list. */
+    var polarVersion by mutableStateOf(0)
     /** A height for the phone's sheet asked for by a script (`peek`, `medium`, `large`), until it is taken. */
     var sheetRequest by mutableStateOf<String?>(null)
     /** A busy job button was pressed: the activity indicator opens its list of running jobs (`job`). */

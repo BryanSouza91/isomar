@@ -483,7 +483,7 @@ private fun RoutingDetail(id: Long, window: Boolean) {
 /** Which polar of the library the route sails with: the one in use, which the performance log learns into too. */
 @Composable
 private fun PolarRow() {
-    var list by remember { mutableStateOf(Model.call<PolarList>("polar_list") ?: PolarList()) }
+    var list by remember(Model.polarVersion) { mutableStateOf(Model.call<PolarList>("polar_list") ?: PolarList()) }
     var open by remember { mutableStateOf(false) }
     val current = list.polars.firstOrNull { it.id == list.active }
     Row(Modifier.fillMaxWidth().clickable { open = true }.padding(horizontal = 16.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -496,6 +496,11 @@ private fun PolarRow() {
                     val e = Model.send("polar_activate", Model.args("id" to p.id))
                     if (e != null) Model.error = io.github.isomar.ErrorRequest("Could not use the polar", e)
                     list = Model.call<PolarList>("polar_list") ?: list
+                })
+                androidx.compose.material3.HorizontalDivider()
+                androidx.compose.material3.DropdownMenuItem(text = { Text("Import polar file…") }, onClick = {
+                    open = false
+                    Model.pickFile("polar")
                 })
             }
         }

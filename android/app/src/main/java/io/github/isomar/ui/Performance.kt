@@ -93,7 +93,10 @@ private fun Content(p: PerformanceInfo, clear: () -> Unit) {
             if (analysing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.Refresh, "Analyse again")
         }
     }
-    Text("Logged against the polar ${p.polar}", fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp))
+    Row(Modifier.padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Logged against the polar ${p.polar}", fontSize = 13.sp, modifier = Modifier.weight(1f))
+        TextButton(onClick = { Model.pickFile("polar") }) { Text("Import polar…") }
+    }
     p.error?.let { Text("The log could not be read: $it", fontSize = 13.sp, color = c(Tok.alarm), modifier = Modifier.padding(horizontal = 20.dp)) }
 
     SectionHeader("Log")

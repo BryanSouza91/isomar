@@ -32,6 +32,7 @@ class MainActivity : ComponentActivity() {
     private val gps by lazy { DeviceLocation(applicationContext) }
 
     private val openGpx = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(::importGpx) }
+    private val openPolar = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(::importPolar) }
     private val openCharts = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> uri?.let(::importCharts) }
     private val saveFile = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri -> uri?.let(::saveTo) }
     /** What writes the file being saved, to a temporary path. */
@@ -136,6 +137,7 @@ class MainActivity : ComponentActivity() {
     private fun pick(kind: String) {
         when {
             kind == "gpx" -> openGpx.launch(arrayOf("application/gpx+xml", "application/octet-stream", "text/xml", "application/xml", "*/*"))
+            kind == "polar" -> openPolar.launch(arrayOf("text/csv", "text/plain", "application/octet-stream", "*/*"))
             kind == "charts" -> openCharts.launch(null)
             kind.startsWith("gpx-export:") -> {
                 val parts = kind.split(':', limit = 3)
@@ -152,6 +154,34 @@ class MainActivity : ComponentActivity() {
             .onFailure { Model.error = ErrorRequest("Could not read the file", it.message ?: ""); return }
         Model.send("gpx_import", Model.args("path" to out.absolutePath))?.let { Model.error = ErrorRequest("Could not import the file", it) }
         out.delete()
+    }
+
+    private fun importPolar(uri: Uri) {
+        val dir = File(cacheDir, "import").apply { mkdirs() }
+        val out = File(dir, "import.pol")
+        runCatching { contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { i.copyTo(it) } } }
+            .onFailure { Model.error = ErrorRequest("Could not read the polar file", it.message ?: ""); return }
+        val imported = try {
+            Model.dict("polar_import", Model.args("path" to out.absolutePath))
+        } finally {
+            out.delete()
+        }
+        val parseErr = imported?.str("error")?.ifEmpty { null }
+        if (imported == null || parseErr != null) {
+            Model.error = ErrorRequest("Could not import the polar", parseErr ?: "Invalid polar file")
+            return
+        }
+        val name = displayName(uri)?.substringBeforeLast('.')?.trim()?.ifEmpty { null } ?: "Imported polar"
+        val saveErr = Model.send(
+            "polar_save_as",
+            Model.args("name" to name, "tws" to imported["tws"], "twa" to imported["twa"], "speeds" to imported["speeds"], "activate" to true),
+        )
+        if (saveErr != null) {
+            Model.error = ErrorRequest("Could not save the polar", saveErr)
+            return
+        }
+        Model.polarVersion++
+        Model.show("Imported polar $name")
     }
 
     private fun saveTo(uri: Uri) {
