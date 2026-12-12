@@ -376,6 +376,7 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     let mut settings = routing::settings_for_distance(sea_nm);
     let peak_kn = crate::flows::currents::tide_settings(app, &mut settings, sea_nm, &area, &path, req.earliest, 13.0);
     req.boat.apply(&mut settings);
+    settings.weights = Some(req.prefs.weights.clone());
     job.detail(&gettext("Preparing the land"));
     let (land, missing_tiles) = routing::prepare_land(app, start, dest, area, sea_nm, &path).await;
     let search = Rc::new(Search { source: models[0], start, dest, polar, settings, area, land: Arc::new(land) });
