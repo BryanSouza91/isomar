@@ -99,6 +99,25 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             Some((heads, sections)) => json!({ "heads": heads, "sections": sections }),
             None => Value::Null,
         },
+        "route_history" => serde_json::to_value(vm::router::history_list(app, i(args, "id"))).unwrap_or(Value::Null),
+        "route_history_open" => json!({ "ok": crate::router::open_history(app, i(args, "run_id")) }),
+        "route_history_compare" => {
+            let run_ids: Vec<i64> = args
+                .get("run_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            let route_id = args.get("id").and_then(|v| v.as_i64());
+            match vm::router::history_compare(app, route_id, &run_ids) {
+                Some((heads, sections)) => json!({ "heads": heads, "sections": sections }),
+                None => Value::Null,
+            }
+        }
+        "route_history_delete" => {
+            let ok = app.session.borrow().delete_routing_run(i(args, "run_id")).unwrap_or(false);
+            app.refresh();
+            json!({ "ok": ok })
+        }
         "auto_defaults" => {
             let st = app.settings.borrow();
             json!({ "safety_depth": st.safety_depth, "clearance_nm": st.auto_clearance_nm, "offline": crate::debug::offline() })

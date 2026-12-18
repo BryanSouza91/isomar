@@ -430,6 +430,27 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     }
     let results = Rc::new(Results::new(models, scans, req.prefs.cautious, start));
     let best = results.ranked.first().map(|&i| results.scan.candidates[i].depart);
+    if let (Some(&best_idx), Some(depart)) = (results.ranked.first(), best) {
+        let w = app.weather.borrow();
+        let currents = if w.currents.route_with { w.currents.sources_text(&search.area) } else { None };
+        let tracks: Vec<crate::core::routing::history::HistoryModelTrack> = results
+            .models
+            .iter()
+            .zip(results.scans())
+            .filter_map(|(&model, scan)| {
+                let ex = scan.search_of(best_idx)?;
+                let alt = crate::core::routing::alternatives::best(&ex).into_iter().next()?;
+                Some(crate::core::routing::history::HistoryModelTrack {
+                    source: model,
+                    forecast_run: w.store_of(model).and_then(|st| st.latest_run()),
+                    arrives: alt.arrives,
+                    nodes: alt.path,
+                })
+            })
+            .collect();
+        drop(w);
+        routing::record_history(app, r.id, "window", depart, search.dest, currents, tracks);
+    }
     let body = match best {
         Some(t) => gettext_f("{name}: leave {when}", &[("name", &r.name), ("when", &local(t))]),
         None => gettext("No departure reaches the destination"),

@@ -7,6 +7,7 @@ pub mod along;
 pub mod auto;
 pub mod compare;
 pub mod ensemble;
+pub mod history;
 pub mod isochrone;
 pub mod land;
 pub mod library;

@@ -485,12 +485,48 @@ private fun RoutingDetail(id: Long, window: Boolean) {
         ) { JobLabel(if (window) "Find the best departure" else "Compute the route", Model.busy("route")) }
         EmptyText("The forecast for the passage is downloaded first if it is not already loaded. Planning only: not for navigation.")
 
+        var historyTick by remember { mutableStateOf(0) }
+        val history = remember(id, Model.routerCard, Model.departures, historyTick) {
+            Model.call<List<HistoryRow>>("route_history", Model.args("id" to id)) ?: emptyList()
+        }
+        if (history.isNotEmpty()) {
+            SectionHeader("Recent runs") {
+                if (history.size >= 2) {
+                    TextButton(onClick = {
+                        Model.call<StatsTable>("route_history_compare", Model.args("id" to id))?.let { Model.sheet = TaskSheet.Stats(it) }
+                    }) { Text("Compare") }
+                }
+            }
+            BoxedList {
+                history.forEachIndexed { idx, h ->
+                    if (idx > 0) ListDivider()
+                    Row(
+                        Modifier.fillMaxWidth().clickable { Model.send("route_history_open", Model.args("run_id" to h.id)) }.padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${h.depart} · ${h.models}", fontSize = 15.sp, maxLines = 1)
+                            Text("${h.summary} · ${h.kind} · saved ${h.created}", fontSize = 12.sp, color = c(Tok.textMuted), maxLines = 2)
+                        }
+                        IconButton(onClick = {
+                            Model.send("route_history_delete", Model.args("run_id" to h.id))
+                            historyTick++
+                        }) { Icon(Icons.Outlined.Close, "Delete run") }
+                    }
+                }
+            }
+        }
+
         Spacer(Modifier.height(32.dp))
     }
 }
 
 @kotlinx.serialization.Serializable private data class PolarEntry(val id: String = "", val name: String = "")
 @kotlinx.serialization.Serializable private data class PolarList(val active: String = "", val polars: List<PolarEntry> = emptyList())
+@kotlinx.serialization.Serializable private data class HistoryRow(
+    val id: Long = 0, val created: String = "", val kind: String = "", val depart: String = "",
+    val models: String = "", val polar: String = "", val summary: String = "", val arrives: Boolean = true,
+)
 
 /** Which polar of the library the route sails with: the one in use, which the performance log learns into too. */
 @Composable

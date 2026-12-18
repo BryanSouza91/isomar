@@ -380,9 +380,47 @@ pub struct RoutingPage {
     again: Cell<bool>,
     /// Brings the forecast row up to date.
     forecast_status: Rc<dyn Fn()>,
+    /// Cached routing run history widgets.
+    history_group: adw::PreferencesGroup,
+    history_list: gtk::ListBox,
+    history_compare: gtk::Button,
 }
 
 impl RoutingPage {
+    fn refresh_history(&self, app: &AppState) {
+        let rows = isomar_app::vm::router::history_list(app, self.route_id);
+        self.history_group.set_visible(!rows.is_empty());
+        self.history_compare.set_visible(rows.len() >= 2);
+        while let Some(child) = self.history_list.first_child() {
+            self.history_list.remove(&child);
+        }
+        for h in rows {
+            let title = format!("{} · {}", h.depart, h.models);
+            let subtitle = format!("{} · {} · saved {}", h.summary, h.kind, h.created);
+            let row = adw::ActionRow::builder().title(title).subtitle(subtitle).subtitle_lines(2).activatable(true).build();
+            let app_open = self.app.clone();
+            let id = h.id;
+            row.connect_activated(move |_| {
+                if let Some(a) = app_open.upgrade() {
+                    isomar_app::router::open_history(&a, id);
+                }
+            });
+            let del = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text(gettext("Delete run"))
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let app_del = self.app.clone();
+            del.connect_clicked(move |_| {
+                if let Some(a) = app_del.upgrade() {
+                    isomar_app::api::call(&a, "route_history_delete", &serde_json::json!({ "run_id": id }));
+                }
+            });
+            row.add_suffix(&del);
+            self.history_list.append(&row);
+        }
+    }
     /// Shows the active polar, and its performance, once another one is made active.
     fn follow_polar(&self, app: &AppState) {
         if *self.polar_id.borrow() == app.settings.borrow().polar {
@@ -480,6 +518,7 @@ pub fn update(app: &AppState) {
     let Some(page) = SHOWN.with(|s| s.borrow().upgrade()) else { return };
     page.follow_polar(app);
     (page.forecast_status)();
+    page.refresh_history(app);
     let ours = app.departures.borrow().as_ref().is_some_and(|d| d.source.id == page.route_id);
     page.update(if ours { isomar_app::vm::departures::departures(app) } else { None }.as_ref());
 }
@@ -568,6 +607,25 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
     results.add(&list);
     content.append(&results);
 
+    // Recent cached runs from SQLite (`routing_runs`).
+    let history_group = adw::PreferencesGroup::builder().title(gettext("Recent runs")).visible(false).build();
+    let history_compare = gtk::Button::builder().label(gettext("Compare")).css_classes(["flat"]).valign(gtk::Align::Center).visible(false).build();
+    history_group.set_header_suffix(Some(&history_compare));
+    let history_list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
+    history_group.add(&history_list);
+    content.append(&history_group);
+    {
+        let app = Rc::downgrade(app);
+        history_compare.connect_clicked(move |_| {
+            if let Some(a) = app.upgrade()
+                && let Some((heads, sections)) = isomar_app::vm::router::history_compare(&a, Some(route_id), &[])
+            {
+                let heads: Vec<String> = heads.iter().map(|h| format!("<b>{}</b>", gtk::glib::markup_escape_text(h))).collect();
+                crate::ui::routing_stats::show_sections(&gettext("Compare cached runs"), &heads, &sections);
+            }
+        });
+    }
+
     let scroller = super::scrolled(&content);
     let page = Rc::new(RoutingPage {
         app: Rc::downgrade(app),
@@ -586,6 +644,9 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
         previewing: Cell::new(false),
         again: Cell::new(false),
         forecast_status,
+        history_group,
+        history_list,
+        history_compare,
     });
     {
         let shown = page.shown.clone();

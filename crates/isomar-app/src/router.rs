@@ -102,6 +102,8 @@ pub struct RouterPreview {
     pub comparison: Option<Comparison>,
     /// The current it sailed in, in words ("Copernicus NW Shelf"), when it had one.
     pub currents: Option<String>,
+    /// Note shown when previewing a cached historical run from SQLite (`open_history`).
+    pub history_note: Option<String>,
 }
 
 impl RouterPreview {
@@ -111,7 +113,7 @@ impl RouterPreview {
     pub fn new(id: u64, source: Route, ex: Exploration, weather_time: DateTime<Utc>) -> RouterPreview {
         let end = ex.arrived.as_ref().map(|r| r.arrival).or(ex.horizon).unwrap_or(ex.depart);
         let alts = alternatives::best(&ex).into_iter().map(|alt| Choice { alt, colour: 0 }).collect();
-        RouterPreview { id, version: 0, source, ex, alts, selected: 0, t: end, end, weather_time, replay: None, land: None, model: Default::default(), runs: Vec::new(), comparison: None, currents: None }
+        RouterPreview { id, version: 0, source, ex, alts, selected: 0, t: end, end, weather_time, replay: None, land: None, model: Default::default(), runs: Vec::new(), comparison: None, currents: None, history_note: None }
     }
 
     /// The index in `runs` of the model shown.
@@ -395,6 +397,79 @@ pub fn replay(app: &Rc<AppState>, route_id: i64) -> bool {
     preview.model = model.unwrap_or(app.weather.borrow().source);
     let store = if kept { std::mem::replace(&mut app.weather.borrow_mut().store, plan.forecast) } else { app.weather.borrow().store.clone() };
     preview.replay = Some(Replay { route_id, store, edited, run, model });
+    follow_weather(app, preview.t);
+    app.canvas.fit_bounds(&bounds);
+    *app.router.borrow_mut() = Some(preview);
+    app.refresh();
+    true
+}
+
+/// Opens a cached routing run from SQLite history onto the chart preview (0 compute, 0 network).
+pub fn open_history(app: &Rc<AppState>, run_id: i64) -> bool {
+    let (loaded, source) = {
+        let s = app.session.borrow();
+        let Ok(Some((header, data))) = s.routing_run(run_id) else { return false };
+        let source = s.routes.iter().find(|r| r.id == header.source_route_id).cloned();
+        (Some((header, data)), source)
+    };
+    let (Some((header, data)), Some(source)) = (loaded, source) else { return false };
+    let tracks = data.alternatives();
+    if tracks.is_empty() {
+        return false;
+    }
+    let start = tracks[0].2.path[0].pos;
+    let first_arrives = tracks[0].2.arrives;
+    let first_end = tracks[0].2.end;
+    let ex = Exploration {
+        start,
+        dest: data.dest,
+        depart: data.depart,
+        lead: Duration::zero(),
+        step: Duration::hours(1),
+        tree: Vec::new(),
+        fronts: Vec::new(),
+        joins: Vec::new(),
+        arrived: None,
+        horizon: (!first_arrives).then_some(first_end),
+        stalled: false,
+        nearest: None,
+    };
+    let mut bounds = Bounds::EMPTY;
+    for (_, _, alt) in &tracks {
+        for n in &alt.path {
+            bounds.extend([n.pos.lon, n.pos.lat]);
+        }
+    }
+    bounds.extend([data.dest.lon, data.dest.lat]);
+    let pad = 0.05 * bounds.width().max(bounds.height()).max(0.2);
+    let mut bounds = bounds.expanded(pad);
+    bounds.min_lat -= 0.7 * bounds.height();
+
+    close(app);
+    let weather_time = app.weather.borrow().time;
+    let mut preview = RouterPreview::new(super::flows::routing::next_preview_id(), source, ex, weather_time);
+    preview.end = tracks.iter().map(|(_, _, a)| a.end).fold(first_end, DateTime::max);
+    preview.t = preview.end;
+    preview.model = tracks[0].0;
+    preview.currents = data.currents.clone();
+    preview.alts = tracks
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, alt))| Choice { alt, colour: i % ALT_COLOURS.len() })
+        .collect();
+    let saved = header.created_at.with_timezone(&Local).format("%a %d %b %H:%M").to_string();
+    let note = if first_arrives {
+        gettext_f(
+            "Saved {saved} · {models} · {polar}. Left {depart}, arrived {eta}.",
+            &[("saved", &saved), ("models", &header.models), ("polar", &header.polar), ("depart", &local(data.depart)), ("eta", &local(first_end))],
+        )
+    } else {
+        gettext_f(
+            "Saved {saved} · {models} · {polar}. Left {depart}; forecast ended {eta}.",
+            &[("saved", &saved), ("models", &header.models), ("polar", &header.polar), ("depart", &local(data.depart)), ("eta", &local(first_end))],
+        )
+    };
+    preview.history_note = Some(note);
     follow_weather(app, preview.t);
     app.canvas.fit_bounds(&bounds);
     *app.router.borrow_mut() = Some(preview);

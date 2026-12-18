@@ -108,6 +108,52 @@ fn cruising_region_and_cached_only_defaults_work() {
 }
 
 #[test]
+fn routing_history_list_open_compare_and_delete() {
+    use crate::core::routing::history::{HistoryModelTrack, RoutingRunData};
+    use crate::core::routing::isochrone::Node;
+    use crate::core::weather::source::Source;
+
+    let app = app();
+    let mut route = crate::core::nav::model::Route::new("Passage");
+    route.points.push(crate::core::nav::model::RoutePoint::new("A", LatLon::new(24.1, -110.3)));
+    route.points.push(crate::core::nav::model::RoutePoint::new("B", LatLon::new(23.2, -106.4)));
+    let rid = app.session.borrow_mut().save_route(&route).unwrap().id;
+    let t0 = chrono::Utc::now();
+    let make = |hrs: i64| RoutingRunData {
+        depart: t0,
+        dest: LatLon::new(23.2, -106.4),
+        polar: "Cruiser".into(),
+        currents: None,
+        tracks: vec![HistoryModelTrack {
+            source: Source::Gfs,
+            forecast_run: Some(t0),
+            arrives: true,
+            nodes: vec![
+                Node { pos: LatLon::new(24.1, -110.3), time: t0, cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 12.0, twd: 320.0, motoring: false, current: (0.0, 0.0) },
+                Node { pos: LatLon::new(23.2, -106.4), time: t0 + chrono::Duration::hours(hrs), cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 16.0, twd: 310.0, motoring: false, current: (0.0, 0.0) },
+            ],
+        }],
+    };
+    let r1 = app.session.borrow().save_routing_run(rid, "route", &make(30)).unwrap();
+    let r2 = app.session.borrow().save_routing_run(rid, "window", &make(33)).unwrap();
+
+    let list = call(&app, "route_history", &json!({ "id": rid }));
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    let cmp = call(&app, "route_history_compare", &json!({ "id": rid }));
+    assert_eq!(cmp["heads"].as_array().unwrap().len(), 2);
+    assert!(cmp["sections"].as_array().unwrap().len() >= 2);
+
+    let open = call(&app, "route_history_open", &json!({ "run_id": r2 }));
+    assert_eq!(open["ok"], true);
+    assert!(vm::router::card(&app).unwrap().title.contains("Cached"));
+
+    let del = call(&app, "route_history_delete", &json!({ "run_id": r1 }));
+    assert_eq!(del["ok"], true);
+    assert_eq!(call(&app, "route_history", &json!({ "id": rid })).as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn one_field_colours_the_sea_and_wave_arrows_go_over_either() {
     let app = app();
     let page = || call(&app, "weather_page", &Value::Null);

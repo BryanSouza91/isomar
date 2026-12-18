@@ -281,6 +281,32 @@ impl Session {
         self.nav = None;
     }
 
+    // Routing run history
+
+    pub fn save_routing_run(
+        &self,
+        source_route_id: i64,
+        kind: &str,
+        data: &crate::routing::history::RoutingRunData,
+    ) -> Result<i64, rusqlite::Error> {
+        self.store.save_routing_run(source_route_id, kind, data, crate::routing::history::MAX_RUNS_PER_ROUTE)
+    }
+
+    pub fn routing_runs(&self, source_route_id: i64) -> Result<Vec<crate::routing::history::RoutingRunHeader>, rusqlite::Error> {
+        self.store.routing_runs(source_route_id)
+    }
+
+    pub fn routing_run(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(crate::routing::history::RoutingRunHeader, crate::routing::history::RoutingRunData)>, rusqlite::Error> {
+        self.store.routing_run(run_id)
+    }
+
+    pub fn delete_routing_run(&self, run_id: i64) -> Result<bool, rusqlite::Error> {
+        self.store.delete_routing_run(run_id)
+    }
+
     // Anchor
 
     pub fn set_anchor(&mut self, center: LatLon, radius_nm: f64) {

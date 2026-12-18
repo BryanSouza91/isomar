@@ -530,6 +530,26 @@ fn fit_passage(app: &Rc<AppState>, start: LatLon, dest: LatLon) {
     app.canvas.fit_bounds(&Bounds { min_lon: start.lon.min(dest.lon) - dlon, max_lon: start.lon.max(dest.lon) + dlon, min_lat: start.lat.min(dest.lat) - dlat, max_lat: start.lat.max(dest.lat) + dlat });
 }
 
+/// Saves a cached routing run to SQLite history when `source_route_id > 0` and `tracks` is non-empty.
+pub(crate) fn record_history(
+    app: &AppState,
+    source_route_id: i64,
+    kind: &str,
+    depart: chrono::DateTime<Utc>,
+    dest: LatLon,
+    currents: Option<String>,
+    tracks: Vec<crate::core::routing::history::HistoryModelTrack>,
+) {
+    if source_route_id <= 0 || tracks.is_empty() {
+        return;
+    }
+    let polar = crate::polars::active_name(app);
+    let data = crate::core::routing::history::RoutingRunData { depart, dest, polar, currents, tracks };
+    if let Err(e) = app.session.borrow().save_routing_run(source_route_id, kind, &data) {
+        isomar_core::log!("route: failed to cache routing run: {e}");
+    }
+}
+
 /// Previews what a search found, with the end-of-search signal when it was searched just now
 /// (`signal`). Returns whether the statistics should open at once.
 fn show_found(app: &Rc<AppState>, source: NavRoute, search: &Search, ex: isochrone::Exploration, missing_tiles: usize, signal: bool) -> bool {
@@ -542,6 +562,16 @@ fn show_found(app: &Rc<AppState>, source: NavRoute, search: &Search, ex: isochro
     preview.model = search.source;
     preview.currents = currents_text(app, &search.area);
     if signal {
+        if let Some(best) = preview.alts.first() {
+            let forecast_run = app.weather.borrow().store_of(search.source).and_then(|st| st.latest_run());
+            let track = crate::core::routing::history::HistoryModelTrack {
+                source: search.source,
+                forecast_run,
+                arrives: best.alt.arrives,
+                nodes: best.alt.path.clone(),
+            };
+            record_history(app, preview.source.id, "route", preview.ex.depart, preview.ex.dest, preview.currents.clone(), vec![track]);
+        }
         signal_found(app, &preview);
     }
     let stats = crate::router::show(app, preview);
@@ -771,6 +801,21 @@ pub async fn compute_models(app: &Rc<AppState>, route: NavRoute, search: &Search
             preview.end = preview.runs.iter().map(|r| r.best.end).fold(preview.end, chrono::DateTime::max);
             preview.t = preview.end;
             preview.comparison = Some(crate::router::Comparison { polar, settings, area: b, cross, agree });
+            {
+                let w = app.weather.borrow();
+                let tracks: Vec<crate::core::routing::history::HistoryModelTrack> = preview
+                    .runs
+                    .iter()
+                    .map(|r| crate::core::routing::history::HistoryModelTrack {
+                        source: r.model,
+                        forecast_run: w.store_of(r.model).and_then(|st| st.latest_run()),
+                        arrives: r.best.arrives,
+                        nodes: r.best.path.clone(),
+                    })
+                    .collect();
+                drop(w);
+                record_history(app, preview.source.id, "route", preview.ex.depart, preview.ex.dest, preview.currents.clone(), tracks);
+            }
             signal_found(app, &preview);
             let stats = crate::router::show(app, preview);
             if missing_tiles > 0 {
