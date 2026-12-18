@@ -117,6 +117,7 @@ import kotlinx.serialization.Serializable
 )
 
 @Serializable data class WeatherArea(val north: String = "", val south: String = "", val west: String = "", val east: String = "")
+@Serializable data class CruisingRegion(val label: String = "", val north: String = "", val south: String = "", val west: String = "", val east: String = "")
 @Serializable data class WeatherGroup(val id: String = "", val label: String = "", val default: Boolean = false)
 /** A forecast model to pick (`flows::weather::model_choices`): what it is and what is loaded of it. */
 @Serializable data class ModelChoice(val id: String = "", val label: String = "", val about: String = "", val detail: String = "", val loaded: Boolean = false, val shown: Boolean = false)
@@ -133,6 +134,8 @@ import kotlinx.serialization.Serializable
     val rect: WeatherArea? = null, val horizons: List<String> = emptyList(), val steps: List<String> = emptyList(), val groups: List<WeatherGroup> = emptyList(),
     /** Tidal streams and ocean currents, shared by every model (`currents::page`). */
     val currents: CurrentsPage? = null,
+    /** Saved reusable cruising region for weather downloads. */
+    val cruisingRegion: CruisingRegion? = null,
 )
 @Serializable data class CurrentSourceLine(val id: String = "", val label: String = "", val detail: String = "")
 @Serializable data class AtlasLine(val id: String = "", val name: String = "", val detail: String = "", val installed: Boolean = false)

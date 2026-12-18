@@ -515,6 +515,20 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
     let step_now = steps[STEPS_H.iter().position(|h| *h == prefs.step_hours).unwrap_or(1)].clone();
     let step = rows.combo(&gettext("Try a departure"), &steps, Some(&step_now));
     let (models, forecast_status) = forecast_rows(app, &rows);
+    let cached_sources = {
+        let s = app.settings.borrow();
+        if s.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { s.routing_sources.clone() }
+    };
+    let cached_summary = isomar_app::flows::routing::cached_weather_summary(app, &cached_sources);
+    let cached_only = rows.switch(&gettext("Use cached weather only"), &cached_summary, app.settings.borrow().routing_cached_only);
+    {
+        let app = Rc::downgrade(app);
+        cached_only.connect_active_notify(move |row| {
+            let Some(app) = app.upgrade() else { return };
+            app.settings.borrow_mut().routing_cached_only = row.is_active();
+            app.apply_settings();
+        });
+    }
     // Currents: one switch for every model, with what covers the passage.
     rows.group(&gettext("Currents"));
     let points: Vec<_> = r.points.iter().map(|p| p.pos).collect();
@@ -671,8 +685,9 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
                 Mode::Fixed => {
                     let Some(depart) = leave.get() else { return };
                     let sources = remember_models(&app, models());
+                    let cached_only = cached_only.is_active();
                     spawn(async move {
-                        isomar_app::flows::routing::run(&app, RouteRequest { route_id, depart, boat, sources }).await;
+                        isomar_app::flows::routing::run(&app, RouteRequest { route_id, depart, boat, sources, cached_only }).await;
                         drop(busy);
                     });
                 }
@@ -680,8 +695,9 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
                     let Some(earliest) = earliest.get() else { return };
                     let prefs = WindowPrefs { weights: weights.get(), days: days.value(), step_hours: STEPS_H[(step.selected() as usize).min(STEPS_H.len() - 1)], cautious: rank.selected() == 1 };
                     let sources = remember_models(&app, models());
+                    let cached_only = cached_only.is_active();
                     spawn(async move {
-                        isomar_app::flows::departures::run(&app, WindowRequest { route_id, earliest, prefs, boat, sources }).await;
+                        isomar_app::flows::departures::run(&app, WindowRequest { route_id, earliest, prefs, boat, sources, cached_only }).await;
                         drop(busy);
                     });
                 }

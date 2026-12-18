@@ -29,14 +29,18 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             let id = i(args, "id");
             let s = app.session.borrow();
             let Some(r) = s.routes.iter().find(|r| r.id == id) else { return Some(Value::Null) };
+            let st = app.settings.borrow();
+            let sources = if st.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { st.routing_sources.clone() };
             json!({
                 "from": r.points.first().map(|p| p.name.clone()).unwrap_or_default(),
                 "to": r.points.last().map(|p| p.name.clone()).unwrap_or_default(),
                 "departure": r.departure.unwrap_or_else(Utc::now).with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
                 "boat": { "performance_pct": flows::routing::default_performance(app), "use_engine": false, "motor_kn": 5.0, "max_wind_kn": 35.0 },
                 "model": app.weather.borrow().source.id(),
-                "models": app.settings.borrow().routing_sources.iter().map(|m| m.id()).collect::<Vec<_>>(),
+                "models": st.routing_sources.iter().map(|m| m.id()).collect::<Vec<_>>(),
                 "currents": flows::routing::currents_choice(app, &r.points.iter().map(|p| p.pos).collect::<Vec<_>>()),
+                "cached_only": st.routing_cached_only,
+                "cached_summary": flows::routing::cached_weather_summary(app, &sources),
             })
         }
         "route_compute" if flows::routing::is_weather_route(app, i(args, "id")) => error(gettext("This route was made by weather routing: route the route it came from instead.")),
@@ -45,7 +49,8 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                 if let Some(on) = args.get("currents").and_then(|v| v.as_bool()) {
                     flows::routing::set_route_with(app, on);
                 }
-                let (app, req) = (app.clone(), flows::routing::RouteRequest { route_id: i(args, "id"), depart, boat: boat_of(args), sources: models_of(app, args) });
+                let cached_only = args.get("cached_only").and_then(|v| v.as_bool()).unwrap_or_else(|| app.settings.borrow().routing_cached_only);
+                let (app, req) = (app.clone(), flows::routing::RouteRequest { route_id: i(args, "id"), depart, boat: boat_of(args), sources: models_of(app, args), cached_only });
                 spawn(async move {
                     flows::routing::run(&app, req).await;
                 });

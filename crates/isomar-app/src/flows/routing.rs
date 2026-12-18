@@ -260,22 +260,60 @@ pub fn passage_hours(sea_nm: f64) -> f64 {
     sea_nm / 3.0 + 24.0
 }
 
+/// Loads disk-cached GRIBs for `source` into memory if nothing is loaded yet.
+fn load_cached_source(app: &Rc<AppState>, source: Source) {
+    if app.weather.borrow().store_of(source).is_some_and(|st| !st.is_empty()) {
+        return;
+    }
+    let cache = crate::core::weather::cache::Cache::new(&crate::core::datadir::cache_dir());
+    let (store, n) = cache.load_source(source, Utc::now(), chrono::Duration::hours(72));
+    if n > 0 && !store.is_empty() {
+        isomar_core::log!("route: loaded {n} cached files for {}", source.label());
+        app.weather.borrow_mut().store_of_mut(source).merge(store);
+    }
+}
+
+/// Concise summary of what is cached/loaded for `sources` (e.g. `"GFS 12Z (3h old), ECMWF IFS 00Z (15h old)"`).
+pub fn cached_weather_summary(app: &AppState, sources: &[Source]) -> String {
+    let w = app.weather.borrow();
+    let now = Utc::now();
+    let parts: Vec<String> = sources
+        .iter()
+        .filter_map(|s| {
+            let run = w.store_of(*s)?.latest_run()?;
+            let age_h = (now - run).num_hours().max(0);
+            Some(gettext_f("{model} {run} ({h}h old)", &[("model", s.label()), ("run", &run.format("%HZ").to_string()), ("h", &age_h.to_string())]))
+        })
+        .collect();
+    if parts.is_empty() {
+        gettext("No cached forecast loaded for selected models")
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Fetches `source`'s forecast for the box round `points` and `area` (and `extra` groups besides wind
 /// and pressure), unless what is loaded already covers it, and shows it. The box is rounded outwards
 /// to whole `FORECAST_LATTICE_DEG`, so a route nudged a little asks for the same forecast and finds it
-/// loaded (or in the cache). Forecasts of other areas stay loaded beside the new one. GFS is fetched
-/// to its end, as its downloads are small; a model downloaded whole-globe only as far as `until`.
-/// False when the download was cancelled or failed.
-pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>) -> bool {
+/// loaded (or in the cache). If a saved cruising region contains the passage, that full region box is
+/// used so chained routes reuse one forecast. When `cached_only` is true, nothing is downloaded.
+/// False when the download was cancelled, failed, or cached data does not cover the passage.
+pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, cached_only: bool) -> bool {
     crate::flows::weather::show_source(app, source);
     let mut points = points.to_vec();
     points.extend([LatLon::new(area.min_lat, area.min_lon), LatLon::new(area.max_lat, area.max_lon)]);
     let Some(mut req) = planner::route_request(source, &points) else { return true };
     req.area = req.area.outward(FORECAST_LATTICE_DEG);
+    // Expand to the saved cruising region when the passage lies inside it so all legs share one box.
+    if let Some(cr) = app.settings.borrow().cruising_region
+        && cr.contains_area(&req.area)
+    {
+        req.area = cr.to_area().outward(FORECAST_LATTICE_DEG);
+    }
     // A regional model: its parent's forecast first, for around it and after it, then its own over the
     // part of the passage it covers.
     if let Some(parent) = source.parent() {
-        if !Box::pin(ensure_forecast(app, parent, &points, area, extra, until)).await {
+        if !Box::pin(ensure_forecast(app, parent, &points, area, extra, until, cached_only)).await {
             return false;
         }
         crate::flows::weather::show_source(app, source);
@@ -292,6 +330,12 @@ pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLo
         // Pressure is only for the isobars, and from a whole-globe or whole-Europe model it would add a
         // quarter to the download.
         req.groups.retain(|g| *g != Group::Pressure);
+    }
+    load_cached_source(app, source);
+    if cached_only {
+        let has_wind = app.weather.borrow().store_of(source).is_some_and(|st| st.wind_range_in(Some(&area)).is_some());
+        isomar_core::log!("route: cached-only {} over {:?}: {}", source.label(), area, if has_wind { "available" } else { "missing" });
+        return has_wind;
     }
     // Not inside the `if`: the borrow must end before the download takes its own.
     let covered = app.weather.borrow().store_of(source).is_some_and(|st| planner::covers(st, &req, Utc::now()));
@@ -551,6 +595,8 @@ pub struct RouteRequest {
     pub boat: BoatParams,
     /// The forecast models to route on: one search each, compared when there are several.
     pub sources: Vec<Source>,
+    /// Route strictly from cached/loaded forecasts and currents without hitting the network.
+    pub cached_only: bool,
 }
 
 /// `sources` in `Source::ALL`'s order without repeats, or the model shown when there are none.
@@ -561,18 +607,21 @@ pub fn models_of(app: &AppState, sources: &[Source]) -> Vec<Source> {
 
 /// Fetches each model's forecast for the passage, and keeps the models whose forecast came and
 /// covers `depart`. When none does, the reason is told and the list is empty.
-pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Source], points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, depart: chrono::DateTime<Utc>, title: &str) -> Vec<Source> {
+#[allow(clippy::too_many_arguments)]
+pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Source], points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, depart: chrono::DateTime<Utc>, title: &str, cached_only: bool) -> Vec<Source> {
     let mut ok = Vec::new();
     let mut problem = None;
     for (i, src) in sources.iter().enumerate() {
-        let detail = if sources.len() > 1 {
+        let detail = if cached_only {
+            gettext_f("Checking cached {model} forecast", &[("model", src.label())])
+        } else if sources.len() > 1 {
             gettext_f("Getting the {model} forecast ({i} of {n})", &[("model", src.label()), ("i", &(i + 1).to_string()), ("n", &sources.len().to_string())])
         } else {
             gettext_f("Getting the {model} forecast", &[("model", src.label())])
         };
         job.detail(&detail);
         let extra: Vec<Group> = extra.iter().copied().filter(|g| src.has(*g)).collect();
-        if !ensure_forecast(app, *src, points, area, &extra, until).await {
+        if !ensure_forecast(app, *src, points, area, &extra, until, cached_only).await {
             continue;
         }
         let range = app.weather.borrow().store_of(*src).and_then(|st| st.wind_range_in(Some(&area)));
@@ -585,8 +634,13 @@ pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Sourc
         }
     }
     if ok.is_empty() {
-        if let Some(p) = problem {
-            app.show_error(title, &p);
+        let msg = if cached_only {
+            gettext("No cached forecast covers this passage. Switch off 'Use cached weather only' or sync your cruising region on Wi-Fi.")
+        } else {
+            problem.unwrap_or_default()
+        };
+        if !msg.is_empty() {
+            app.show_error(title, &msg);
         }
     } else if ok.len() < sources.len() {
         let left: Vec<&str> = sources.iter().filter(|s| !ok.contains(s)).map(|s| s.label()).collect();
@@ -619,11 +673,11 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     let (area, sea_nm, path) = passage_area(app, start, dest).await;
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
     let until = req.depart + chrono::Duration::minutes((passage_hours(sea_nm) * 60.0) as i64);
-    let models = forecasts_for(app, job, &models_of(app, &req.sources), &points, area, &[], until, req.depart, &gettext("No route found")).await;
+    let models = forecasts_for(app, job, &models_of(app, &req.sources), &points, area, &[], until, req.depart, &gettext("No route found"), req.cached_only).await;
     if models.is_empty() {
         return;
     }
-    crate::flows::currents::ensure(app, job, area, start, dest, until).await;
+    crate::flows::currents::ensure(app, job, area, start, dest, until, req.cached_only).await;
     // The active polar of the library.
     let polar = Arc::new(crate::polars::active(app));
     let mut settings = settings_for_distance(sea_nm);

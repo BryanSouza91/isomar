@@ -22,6 +22,8 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             let prefs = app.settings.borrow().weather_window.clone();
             let s = app.session.borrow();
             let Some(r) = s.routes.iter().find(|r| r.id == id) else { return Some(Value::Null) };
+            let st = app.settings.borrow();
+            let sources = if st.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { st.routing_sources.clone() };
             json!({
                 "from": r.points.first().map(|p| p.name.clone()).unwrap_or_default(),
                 "to": r.points.last().map(|p| p.name.clone()).unwrap_or_default(),
@@ -33,8 +35,10 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                 "max_weight": crate::core::routing::window::MAX_WEIGHT,
                 "cautious": prefs.cautious,
                 "model": app.weather.borrow().source.id(),
-                "models": app.settings.borrow().routing_sources.iter().map(|m| m.id()).collect::<Vec<_>>(),
+                "models": st.routing_sources.iter().map(|m| m.id()).collect::<Vec<_>>(),
                 "currents": flows::routing::currents_choice(app, &r.points.iter().map(|p| p.pos).collect::<Vec<_>>()),
+                "cached_only": st.routing_cached_only,
+                "cached_summary": flows::routing::cached_weather_summary(app, &sources),
             })
         }
         "window_run" if flows::routing::is_weather_route(app, i(args, "id")) => error(gettext("This route was made by weather routing: route the route it came from instead.")),
@@ -44,7 +48,8 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                     flows::routing::set_route_with(app, on);
                 }
                 let prefs = crate::config::WindowPrefs { weights, days: f(args, "days").max(1.0), step_hours: f(args, "step_hours").max(1.0), cautious: args.get("cautious").and_then(|v| v.as_bool()).unwrap_or_else(|| app.settings.borrow().weather_window.cautious) };
-                let (app, req) = (app.clone(), flows::departures::WindowRequest { route_id: i(args, "id"), earliest, prefs, boat: boat_of(args), sources: models_of(app, args) });
+                let cached_only = args.get("cached_only").and_then(|v| v.as_bool()).unwrap_or_else(|| app.settings.borrow().routing_cached_only);
+                let (app, req) = (app.clone(), flows::departures::WindowRequest { route_id: i(args, "id"), earliest, prefs, boat: boat_of(args), sources: models_of(app, args), cached_only });
                 spawn(async move {
                     flows::departures::run(&app, req).await;
                 });

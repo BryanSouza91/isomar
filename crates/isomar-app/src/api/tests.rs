@@ -84,6 +84,30 @@ fn the_weather_estimate_needs_a_valid_area() {
 }
 
 #[test]
+fn cruising_region_and_cached_only_defaults_work() {
+    let app = app();
+    assert!(call(&app, "weather_page", &Value::Null)["cruising_region"].is_null());
+    let r = call(&app, "weather_cruising_region_set", &Value::Null);
+    assert!(r.get("error").is_none(), "{r}");
+    assert!(call(&app, "weather_page", &Value::Null)["cruising_region"]["label"].is_string());
+    assert!(app.settings.borrow().cruising_region.is_some());
+    call(&app, "weather_cruising_region_clear", &Value::Null);
+    assert!(call(&app, "weather_page", &Value::Null)["cruising_region"].is_null());
+    assert!(app.settings.borrow().cruising_region.is_none());
+
+    let mut route = crate::core::nav::model::Route::new("Test");
+    route.points.push(crate::core::nav::model::RoutePoint::new("A", LatLon::new(48.0, -4.0)));
+    route.points.push(crate::core::nav::model::RoutePoint::new("B", LatLon::new(48.5, -3.5)));
+    let id = app.session.borrow_mut().save_route(&route).unwrap().id;
+    let rd = call(&app, "route_defaults", &json!({ "id": id }));
+    assert_eq!(rd["cached_only"], false);
+    assert!(rd["cached_summary"].is_string());
+    let wd = call(&app, "window_defaults", &json!({ "id": id }));
+    assert_eq!(wd["cached_only"], false);
+    assert!(wd["cached_summary"].is_string());
+}
+
+#[test]
 fn one_field_colours_the_sea_and_wave_arrows_go_over_either() {
     let app = app();
     let page = || call(&app, "weather_page", &Value::Null);

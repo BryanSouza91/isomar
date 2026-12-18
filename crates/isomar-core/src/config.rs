@@ -106,6 +106,48 @@ pub struct Settings {
     /// Maximum S-57 navigational purpose / usage band (1 to 6) to display.
     /// None (default) displays all bands up to their scale cutoffs.
     pub enc_max_band: Option<u8>,
+    /// Reusable weather cruising region; routes inside it fetch/reuse this box.
+    pub cruising_region: Option<CruisingRegion>,
+    /// Default to routing strictly from cached weather/currents without downloading.
+    pub routing_cached_only: bool,
+}
+
+/// A saved bounding box for reusable regional weather downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CruisingRegion {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+impl CruisingRegion {
+    pub fn is_valid(self) -> bool {
+        self.south < self.north
+            && self.south >= -90.0
+            && self.north <= 90.0
+            && self.west >= -180.0
+            && self.east <= 180.0
+            && self.west < self.east
+    }
+
+    pub fn to_area(self) -> crate::weather::planner::Area {
+        crate::weather::planner::Area::new(self.south, self.west, self.north, self.east)
+    }
+
+    pub fn from_area(a: &crate::weather::planner::Area) -> Option<Self> {
+        let r = Self { south: a.south, west: a.west, north: a.north, east: a.east };
+        r.is_valid().then_some(r)
+    }
+
+    pub fn contains_area(self, a: &crate::weather::planner::Area) -> bool {
+        self.is_valid()
+            && a.west <= a.east
+            && a.south >= self.south
+            && a.north <= self.north
+            && a.west >= self.west
+            && a.east <= self.east
+    }
 }
 
 /// What the user chose about currents.
@@ -186,6 +228,8 @@ impl Default for Settings {
             boat_performance_pct: None,
             currents: CurrentPrefs::default(),
             enc_max_band: None,
+            cruising_region: None,
+            routing_cached_only: false,
         }
     }
 }

@@ -45,6 +45,40 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
         draw.connect_clicked(move |_| isomar_app::weather::start_pick(&app));
     }
 
+    // Reusable cruising region: download one forecast box and reuse it across all routes inside it.
+    let region = adw::PreferencesGroup::builder().title(gettext("Cruising region")).build();
+    let region_summary = adw::ActionRow::builder()
+        .title(gettext("Not set"))
+        .subtitle(gettext("Set from the current chart view to reuse one forecast across all routes in the area."))
+        .subtitle_lines(3)
+        .build();
+    region.add(&region_summary);
+    let set_region = adw::ButtonRow::builder().title(gettext("Set from current view")).start_icon_name("mark-location-symbolic").build();
+    {
+        let app = app.clone();
+        set_region.connect_activated(move |_| {
+            isomar_app::api::call(&app, "weather_cruising_region_set", &Value::Null);
+        });
+    }
+    region.add(&set_region);
+    let sync_region = adw::ButtonRow::builder().title(gettext("Sync cruising region")).start_icon_name("folder-download-symbolic").visible(false).build();
+    {
+        let app = app.clone();
+        sync_region.connect_activated(move |_| {
+            isomar_app::api::call(&app, "weather_sync_region", &Value::Null);
+        });
+    }
+    region.add(&sync_region);
+    let clear_region = adw::ButtonRow::builder().title(gettext("Clear cruising region")).start_icon_name("user-trash-symbolic").css_classes(["destructive-action"]).visible(false).build();
+    {
+        let app = app.clone();
+        clear_region.connect_activated(move |_| {
+            isomar_app::api::call(&app, "weather_cruising_region_clear", &Value::Null);
+        });
+    }
+    region.add(&clear_region);
+    page.append(&region);
+
     // One field colours the sea, chosen like a radio; barbs, wave arrows and isobars go over it. These
     // were four switches of which two turned each other off.
     let show = adw::PreferencesGroup::builder().title(gettext("Show")).build();
@@ -198,6 +232,17 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
                 summary.set_subtitle(&gettext("Get weather for what is on screen, or draw an area on the chart."));
             }
             manage.set_visible(loaded);
+            if let Some(label) = w.get("cruising_region").and_then(|r| r.get("label")).and_then(|v| v.as_str()) {
+                region_summary.set_title(label);
+                region_summary.set_subtitle(&gettext("Routes inside this box reuse one forecast download."));
+                sync_region.set_visible(true);
+                clear_region.set_visible(true);
+            } else {
+                region_summary.set_title(&gettext("Not set"));
+                region_summary.set_subtitle(&gettext("Set from the current chart view to reuse one forecast across all routes in the area."));
+                sync_region.set_visible(false);
+                clear_region.set_visible(false);
+            }
             let tracked = w.get("tracking").and_then(|t| t.as_array()).cloned().unwrap_or_default();
             for r in tracking_rows.borrow_mut().drain(..) {
                 tracking.remove(&r);

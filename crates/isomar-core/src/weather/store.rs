@@ -202,6 +202,39 @@ impl WeatherStore {
         self.fields.get(&p).is_some_and(|all| all.iter().any(|s| contains(&area_of(s), b) && s[s.len() - 1].time + hold >= until))
     }
 
+    /// Whether the union of loaded areas of `p` lasting until `until` covers `b`.
+    /// Checks a 9x9 sample grid across `b` so overlapping chained-route downloads satisfy
+    /// coverage while disjoint boxes with a gap do not.
+    pub fn reaches_union(&self, p: Param, b: &Bounds, until: DateTime<Utc>) -> bool {
+        if self.reaches(p, b, until) {
+            return true;
+        }
+        let hold = Duration::minutes(HOLD);
+        let areas: Vec<Bounds> = self
+            .fields
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .filter(|s| s[s.len() - 1].time + hold >= until)
+            .map(area_of)
+            .collect();
+        if areas.is_empty() {
+            return false;
+        }
+        const N: usize = 8;
+        for iy in 0..=N {
+            let lat = b.min_lat + (b.max_lat - b.min_lat) * (iy as f64 / N as f64);
+            for ix in 0..=N {
+                let lon = b.min_lon + (b.max_lon - b.min_lon) * (ix as f64 / N as f64);
+                let covered = areas.iter().any(|a| lon >= a.min_lon && lon <= a.max_lon && lat >= a.min_lat && lat <= a.max_lat);
+                if !covered {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The area covered by the first field of any parameter.
     pub fn bounds(&self) -> Option<Bounds> {
         let mut b = Bounds::EMPTY;
@@ -588,5 +621,24 @@ mod tests {
         assert!(a.is_empty() && a.time_range().is_none() && a.bounds().is_none());
         a.clear();
         assert!(!a.has(Param::Gust));
+    }
+
+    #[test]
+    fn reaches_union_covers_overlapping_areas_but_rejects_gaps() {
+        let mut s = WeatherStore::new();
+        let west = Grid { ncols: 3, nrows: 3, xll: -112.0, yll: 20.0, dx: 2.0, dy: 2.0, data: vec![1.0; 9] };
+        let east_overlap = Grid { ncols: 3, nrows: 3, xll: -108.0, yll: 20.0, dx: 2.0, dy: 2.0, data: vec![1.0; 9] };
+        let east_gap = Grid { ncols: 3, nrows: 3, xll: -104.0, yll: 20.0, dx: 2.0, dy: 2.0, data: vec![1.0; 9] };
+
+        let target = Bounds { min_lon: -110.0, min_lat: 21.0, max_lon: -104.0, max_lat: 24.0 };
+        s.add(Field { param: Param::WindU, time: t(12), run: Some(t(0)), grid: west.clone() });
+        s.add(Field { param: Param::WindU, time: t(12), run: Some(t(0)), grid: east_overlap });
+        assert!(!s.reaches(Param::WindU, &target, t(12)));
+        assert!(s.reaches_union(Param::WindU, &target, t(12)));
+
+        let mut gapped = WeatherStore::new();
+        gapped.add(Field { param: Param::WindU, time: t(12), run: Some(t(0)), grid: west });
+        gapped.add(Field { param: Param::WindU, time: t(12), run: Some(t(0)), grid: east_gap });
+        assert!(!gapped.reaches_union(Param::WindU, &target, t(12)));
     }
 }

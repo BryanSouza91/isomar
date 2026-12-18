@@ -327,6 +327,8 @@ pub struct WindowRequest {
     pub boat: BoatParams,
     /// The forecast models to scan on: each departure is costed on each, and ranked over them.
     pub sources: Vec<Source>,
+    /// Scan strictly from cached/loaded forecasts and currents without hitting the network.
+    pub cached_only: bool,
 }
 
 /// The whole flow after the user has chosen: the area, the forecast (with gusts and waves when they
@@ -356,7 +358,7 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
     let extra: Vec<Group> = [(w.gusts > 0.0, Group::Gust), (w.waves > 0.0, Group::Waves)].into_iter().filter(|e| e.0).map(|e| e.1).collect();
     let until = req.earliest + Duration::minutes(((req.prefs.days * 24.0 + routing::passage_hours(sea_nm)) * 60.0) as i64);
-    let models = routing::forecasts_for(app, job, &routing::models_of(app, &req.sources), &points, area, &extra, until, req.earliest, &gettext("No departure to try")).await;
+    let models = routing::forecasts_for(app, job, &routing::models_of(app, &req.sources), &points, area, &extra, until, req.earliest, &gettext("No departure to try"), req.cached_only).await;
     if models.is_empty() {
         return;
     }
@@ -371,7 +373,7 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
         app.show_error(&gettext("No departure to try"), &gettext("The forecast ends less than a day after the earliest departure, too soon to judge the passage. Choose an earlier one."));
         return;
     }
-    crate::flows::currents::ensure(app, job, area, start, dest, until).await;
+    crate::flows::currents::ensure(app, job, area, start, dest, until, req.cached_only).await;
     let polar = Arc::new(crate::polars::active(app));
     let mut settings = routing::settings_for_distance(sea_nm);
     let peak_kn = crate::flows::currents::tide_settings(app, &mut settings, sea_nm, &area, &path, req.earliest, 13.0);

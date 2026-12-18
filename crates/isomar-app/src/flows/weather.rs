@@ -234,6 +234,43 @@ pub fn model_choices(app: &AppState) -> Vec<ModelChoice> {
         .collect()
 }
 
+/// Downloads 7 days of wind, gusts, pressure, and waves (where available) for the saved cruising
+/// region across the selected routing models (or the currently shown model).
+pub async fn sync_cruising_region(app: &Rc<AppState>) {
+    let Some(cr) = app.settings.borrow().cruising_region.filter(|r| r.is_valid()) else {
+        app.toast(&gettext("Set a cruising region first."));
+        return;
+    };
+    let sources: Vec<Source> = {
+        let s = app.settings.borrow();
+        if s.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { s.routing_sources.clone() }
+    };
+    let area = cr.to_area().outward(2.0);
+    let mut synced = 0usize;
+    for src in sources {
+        if !src.covers(area.south, area.west, area.north, area.east) {
+            continue;
+        }
+        let groups: Vec<Group> = [Group::Wind, Group::Gust, Group::Pressure, Group::Waves]
+            .into_iter()
+            .filter(|g| src.has(*g))
+            .collect();
+        let req = Request {
+            source: src,
+            area,
+            groups,
+            horizon_hours: 168.min(src.max_hours()),
+            step_hours: 3,
+        };
+        if run_download(app, req).await {
+            synced += 1;
+        }
+    }
+    if synced > 0 {
+        app.toast(&gettext_f("Cruising region synced ({n} model(s))", &[("n", &synced.to_string())]));
+    }
+}
+
 /// Downloads the weather for `req` as a job (with a progress bar and Cancel) and loads it. Returns
 /// whether it arrived; failures are reported to the shell.
 pub async fn run_download(app: &Rc<AppState>, req: Request) -> bool {

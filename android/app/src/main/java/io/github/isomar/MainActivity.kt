@@ -56,6 +56,10 @@ class MainActivity : ComponentActivity() {
         Model.sound = Alerting::play
         Model.openUrl = { url -> runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
         Model.pickFile = ::pick
+        Model.isMeteredNetwork = {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            cm?.isActiveNetworkMetered == true
+        }
         Model.saveAs = { name, write -> pendingWrite = write; saveFile.launch(name) }
         Alerting.keepScreenOn = { on ->
             if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

@@ -355,6 +355,9 @@ private fun RoutingDetail(id: Long, window: Boolean) {
     var maxWind by remember(id) { mutableDoubleStateOf(35.0) }
     var perf by remember(id) { mutableDoubleStateOf(100.0) }
     var adjust by remember { mutableStateOf(false) }
+    var cachedOnly by remember { mutableStateOf(false) }
+    var cachedSummary by remember { mutableStateOf("") }
+    val metered = remember { Model.isMeteredNetwork() }
     val forecasts = remember(id) { mutableStateListOf(Model.weather.model) }
     var cautious by remember(id) { mutableStateOf(false) }
     var currents by remember(id) { mutableStateOf(true) }
@@ -374,6 +377,8 @@ private fun RoutingDetail(id: Long, window: Boolean) {
             summary = listOf(Chip(null, way, way), Chip("distance", nm, nm))
         }
         ends?.str("departure")?.takeIf { it.isNotEmpty() }?.let { leave = it }
+        cachedSummary = ends?.str("cached_summary") ?: ""
+        cachedOnly = ends?.bool("cached_only") == true || metered
         val d = Model.dict("window_defaults", Model.args("id" to id)) ?: return@LaunchedEffect
         d.str("earliest").takeIf { it.isNotEmpty() }?.let { earliest = it }
         days = d.num("days") ?: 3.0
@@ -422,6 +427,13 @@ private fun RoutingDetail(id: Long, window: Boolean) {
         }
         BoxedList {
             SwitchRow("Sail in the current", currents, subtitle = currentsDetail) { currents = it }
+            ListDivider()
+            val cacheSubtitle = if (metered) {
+                "On cellular: protecting data (0 MB). $cachedSummary"
+            } else {
+                cachedSummary.ifEmpty { "Route offline without downloading forecasts or currents" }
+            }
+            SwitchRow("Use cached weather only", cachedOnly, subtitle = cacheSubtitle) { cachedOnly = it }
         }
         if (window && forecasts.size > 1) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -464,8 +476,8 @@ private fun RoutingDetail(id: Long, window: Boolean) {
             onClick = {
                 Model.job("route") {
                     val models = Model.weather.models.map { it.id }.filter { it in forecasts }
-                    val e = if (!window) Model.send("route_compute", Model.args("id" to id, "departure" to leave, "boat" to boat, "models" to models, "currents" to currents))
-                    else Model.send("window_run", Model.args("id" to id, "earliest" to earliest, "days" to days, "step_hours" to stepHours, "weights" to weights.toMap(), "boat" to boat, "models" to models, "cautious" to cautious, "currents" to currents))
+                    val e = if (!window) Model.send("route_compute", Model.args("id" to id, "departure" to leave, "boat" to boat, "models" to models, "currents" to currents, "cached_only" to cachedOnly))
+                    else Model.send("window_run", Model.args("id" to id, "earliest" to earliest, "days" to days, "step_hours" to stepHours, "weights" to weights.toMap(), "boat" to boat, "models" to models, "cautious" to cautious, "currents" to currents, "cached_only" to cachedOnly))
                     if (e != null) Model.error = io.github.isomar.ErrorRequest(if (window) "Best departure" else "Weather route", e)
                 }
             },

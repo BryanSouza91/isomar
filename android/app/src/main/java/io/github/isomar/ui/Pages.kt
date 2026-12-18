@@ -205,6 +205,17 @@ private fun WeatherPageView() {
             Icon(Icons.Outlined.CropFree, null, Modifier.size(18.dp)); Spacer(Modifier.size(6.dp)); Text("Draw an area")
         }
     }
+    SectionHeader("Cruising region")
+    EmptyText(w.cruisingRegion?.let { "${it.label} — routes inside this box reuse one forecast download." } ?: "Not set. Set from the current chart view to cache one forecast for all routes in the area.")
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { Model.send("weather_cruising_region_set") }) { Text("Set from view") }
+        if (w.cruisingRegion != null) {
+            Button(onClick = { Model.job("weather") { Model.send("weather_sync_region") } }, modifier = Modifier.jobBusy(Model.busy("weather"))) {
+                JobLabel("Sync region", Model.busy("weather"), Icons.Outlined.CloudDownload)
+            }
+            OutlinedButton(onClick = { Model.send("weather_cruising_region_clear") }) { Text("Clear") }
+        }
+    }
     Model.weatherReadout?.let { r ->
         SectionHeader("Here")
         BoxedList {

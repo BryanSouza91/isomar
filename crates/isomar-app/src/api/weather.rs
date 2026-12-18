@@ -55,6 +55,16 @@ fn weather_page(app: &AppState) -> Value {
         let a = crate::weather::rect_area(r);
         json!({ "north": geo::format_lat(a.north), "south": geo::format_lat(a.south), "west": geo::format_lon(a.west), "east": geo::format_lon(a.east) })
     };
+    let cruising_region = app.settings.borrow().cruising_region.filter(|r| r.is_valid()).map(|r| {
+        let label = format!("{}–{}, {}–{}", geo::format_lat(r.south), geo::format_lat(r.north), geo::format_lon(r.west), geo::format_lon(r.east));
+        json!({
+            "north": geo::format_lat(r.north),
+            "south": geo::format_lat(r.south),
+            "west": geo::format_lon(r.west),
+            "east": geo::format_lon(r.east),
+            "label": label,
+        })
+    });
     json!({
         "model": w.source.id(),
         "model_label": w.source.label(),
@@ -65,6 +75,7 @@ fn weather_page(app: &AppState) -> Value {
         "run": w.store.latest_run().map(|r| r.format("%d %b %H UTC").to_string()),
         "from": range.map(|r| fmt(r.0)),
         "to": range.map(|r| fmt(r.1)),
+        "cruising_region": cruising_region,
         // What colours the sea (one field: "none", "wind" or "waves"), and what is drawn over it.
         "fill": w.fill.name(), "barbs": w.barbs, "pressure": w.pressure, "wave_arrows": w.wave_arrows,
         // Why the wave colours and arrows cannot show: the forecast loaded has none. A weather route
@@ -146,6 +157,38 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
         }
         "weather_show_model" => {
             flows::weather::show_source(app, model_of(app, args));
+            json!({})
+        }
+        "weather_cruising_region_set" => {
+            let area = app
+                .weather
+                .borrow()
+                .rect
+                .map(crate::weather::rect_area)
+                .unwrap_or_else(|| Area::from_bounds(&app.canvas.view_info().bounds()));
+            match crate::core::config::CruisingRegion::from_area(&area) {
+                Some(cr) => {
+                    app.settings.borrow_mut().cruising_region = Some(cr);
+                    app.apply_settings();
+                    app.refresh();
+                    app.toast(&gettext("Cruising region saved"));
+                    json!({})
+                }
+                None => error(gettext("The area is not valid.")),
+            }
+        }
+        "weather_cruising_region_clear" => {
+            app.settings.borrow_mut().cruising_region = None;
+            app.apply_settings();
+            app.refresh();
+            app.toast(&gettext("Cruising region cleared"));
+            json!({})
+        }
+        "weather_sync_region" => {
+            let app = app.clone();
+            spawn(async move {
+                flows::weather::sync_cruising_region(&app).await;
+            });
             json!({})
         }
         "weather_download" => match choices_of(app, args).request() {
