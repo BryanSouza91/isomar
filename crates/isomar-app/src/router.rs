@@ -504,6 +504,25 @@ pub fn show(app: &Rc<AppState>, mut preview: RouterPreview) -> bool {
     crate::debug::router_stats()
 }
 
+/// Exports the selected (or `alt_index`) alternative of the active router preview as a
+/// Garmin-ready GPX 1.1 file at `path`. Returns the number of waypoints written.
+pub fn export_preview_gpx(app: &AppState, alt_index: usize, path: &std::path::Path) -> Result<usize, String> {
+    let (name, depart, nodes, land, tol) = {
+        let r = app.router.borrow();
+        let Some(p) = r.as_ref() else { return Err(gettext("No routed preview is open.")) };
+        let Some(choice) = p.alts.get(alt_index).or_else(|| p.alts.get(p.selected)) else {
+            return Err(gettext("No route alternative selected."));
+        };
+        let tol = app.settings.borrow().route_tolerance_nm.max(0.5);
+        let land = p.land.clone();
+        (format!("{} ({})", p.source.name, p.model.label()), p.ex.depart, choice.alt.path.clone(), land, tol)
+    };
+    let land_ref: Option<&dyn crate::core::routing::land::Land> = land.as_deref().map(|l| l as &dyn crate::core::routing::land::Land);
+    let (xml, count) = crate::core::routing::plan::routed_gpx(&name, depart, &nodes, land_ref, tol);
+    std::fs::write(path, xml).map_err(|e| format!("{e}"))?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

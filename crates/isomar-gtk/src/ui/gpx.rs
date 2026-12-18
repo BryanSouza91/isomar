@@ -79,6 +79,25 @@ pub fn export_route_gpx(app: &Rc<AppState>, id: i64) {
     save_gpx(app, gpx::GpxDoc { waypoints: vec![], routes: vec![r], tracks: vec![], warnings: vec![] }, name);
 }
 
+/// Exports the selected alternative of the active weather-router preview as a Garmin-ready GPX 1.1 file.
+pub fn export_router_gpx(app: &Rc<AppState>, alt_index: usize) {
+    let initial_name = {
+        let r = app.router.borrow();
+        let Some(p) = r.as_ref() else { return };
+        format!("{}-{}.gpx", file_stem(&p.source.name), file_stem(p.model.label()))
+    };
+    let app = app.clone();
+    spawn(async move {
+        let dialog = gtk::FileDialog::builder().title(gettext("Export GPX")).initial_name(initial_name).filters(&gpx_filter()).modal(false).build();
+        let Ok(file) = dialog.save_future(window_of(&app).as_ref()).await else { return };
+        let Some(path) = file.path() else { return };
+        match isomar_app::router::export_preview_gpx(&app, alt_index, &path) {
+            Ok(n) => app.toast(&isomar_app::i18n::gettext_f("Exported {n} waypoints", &[("n", &n.to_string())])),
+            Err(e) => show_error(&gettext("Could not write the file"), &e),
+        }
+    });
+}
+
 /// A route name as a file name: no path separators or characters some file systems refuse.
 fn file_stem(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();

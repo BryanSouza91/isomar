@@ -74,6 +74,18 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             vm::router::discard(app);
             json!({})
         }
+        "router_export_gpx" => {
+            let path = s(args, "path");
+            if path.is_empty() {
+                error(gettext("No destination file was given."))
+            } else {
+                let alt = args.get("i").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                match crate::router::export_preview_gpx(app, alt, std::path::Path::new(&path)) {
+                    Ok(count) => json!({ "waypoints": count }),
+                    Err(e) => error(e),
+                }
+            }
+        }
         // The plan a weather route was made from: its statistics, and playing it back.
         "route_plan_stats" => match vm::plan::stats(app, i(args, "id")) {
             Some((heads, sections)) => json!({ "heads": heads, "sections": sections }),

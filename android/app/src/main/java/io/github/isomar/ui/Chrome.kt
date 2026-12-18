@@ -318,6 +318,10 @@ fun RouterSheet(card: RouterCard) {
         }
         Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(onClick = { Model.call<StatsTable>("router_stats")?.let { Model.sheet = TaskSheet.Stats(it) } }, enabled = card.alternatives.isNotEmpty()) { Text("Statistics") }
+            FilledTonalButton(onClick = {
+                val sel = card.alternatives.firstOrNull { it.selected } ?: card.alternatives.firstOrNull()
+                if (sel != null) Model.pickFile("router-gpx:${sel.index}")
+            }, enabled = card.alternatives.isNotEmpty()) { Text("GPX") }
             Spacer(Modifier.weight(1f))
             FilledTonalButton(onClick = { Model.send("router_discard") }) { Text(if (card.replay) "Close" else "Discard") }
             if (!card.replay) {

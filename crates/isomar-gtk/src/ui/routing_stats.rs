@@ -2,6 +2,18 @@
 
 use adw::prelude::*;
 use isomar_app::vm::stats::Section;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+struct CachedPanel {
+    panel: super::float::Panel,
+    heads: Vec<String>,
+    sections: Vec<Section>,
+}
+
+thread_local! {
+    static PANELS: RefCell<HashMap<String, CachedPanel>> = RefCell::new(HashMap::new());
+}
 
 /// The heading of the alternative drawn in token `colour`: its swatch and its number.
 pub fn head(colour: &str, n: usize) -> String {
@@ -12,13 +24,7 @@ pub fn head(colour: &str, n: usize) -> String {
     format!("<span foreground=\"{hex}\" size=\"large\">●</span> <b>{n}</b>")
 }
 
-/// Opens a table of `sections`, a column under each of `heads` (Pango markup).
-pub fn show_sections(title: &str, heads: &[String], sections: &[Section]) {
-    if heads.is_empty() {
-        return;
-    }
-    let dialog = super::float::window(title, 240 + 190 * heads.len() as i32, 640);
-
+fn build_content(heads: &[String], sections: &[Section]) -> adw::ToolbarView {
     let grid = gtk::Grid::builder().column_spacing(18).row_spacing(6).margin_top(12).margin_bottom(12).margin_start(18).margin_end(18).build();
     let mut row = 0;
     for (k, markup) in heads.iter().enumerate() {
@@ -43,7 +49,55 @@ pub fn show_sections(title: &str, heads: &[String], sections: &[Section]) {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(&scroller));
-    dialog.set_content(Some(&toolbar));
-    dialog.present();
+    toolbar
+}
+
+fn open_or_update(title: &str, heads: &[String], sections: &[Section], toggle: bool) {
+    if heads.is_empty() {
+        return;
+    }
+    let cached = PANELS.with(|p| {
+        let map = p.borrow();
+        map.get(title).map(|c| (c.panel.clone(), c.heads == heads && c.sections == sections))
+    });
+    if let Some((panel, same)) = cached {
+        if same {
+            if toggle && panel.is_mapped() {
+                panel.close();
+            } else {
+                panel.present();
+            }
+            return;
+        }
+        panel.set_content(Some(&build_content(heads, sections)));
+        PANELS.with(|p| {
+            if let Some(c) = p.borrow_mut().get_mut(title) {
+                c.heads = heads.to_vec();
+                c.sections = sections.to_vec();
+            }
+        });
+        panel.present();
+        return;
+    }
+    let panel = super::float::window(title, 240 + 190 * heads.len() as i32, 640);
+    panel.set_content(Some(&build_content(heads, sections)));
+    PANELS.with(|p| {
+        p.borrow_mut().insert(
+            title.to_string(),
+            CachedPanel { panel: panel.clone(), heads: heads.to_vec(), sections: sections.to_vec() },
+        );
+    });
+    panel.present();
+}
+
+/// Toggles a table of `sections`, a column under each of `heads` (Pango markup).
+/// Reuses the cached panel for the same data; rebuilds only when `heads` or `sections` change.
+pub fn show_sections(title: &str, heads: &[String], sections: &[Section]) {
+    open_or_update(title, heads, sections, true);
+}
+
+/// Opens or updates a table of `sections` without toggling it closed if already visible.
+pub fn present_sections(title: &str, heads: &[String], sections: &[Section]) {
+    open_or_update(title, heads, sections, false);
 }
 

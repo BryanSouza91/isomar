@@ -154,6 +154,52 @@ fn routing_history_list_open_compare_and_delete() {
 }
 
 #[test]
+fn router_export_gpx_exports_preview_and_rejects_missing_preview() {
+    use crate::core::routing::history::{HistoryModelTrack, RoutingRunData};
+    use crate::core::routing::isochrone::Node;
+    use crate::core::weather::source::Source;
+
+    let app = app();
+    let tmp = std::env::temp_dir().join(format!("isomar_router_export_test_{}.gpx", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    let err = call(&app, "router_export_gpx", &json!({ "path": tmp.to_string_lossy() }));
+    assert!(err.get("error").is_some(), "expected error without open preview, got {err}");
+
+    let mut route = crate::core::nav::model::Route::new("ExportTest");
+    route.points.push(crate::core::nav::model::RoutePoint::new("A", LatLon::new(24.1, -110.3)));
+    route.points.push(crate::core::nav::model::RoutePoint::new("B", LatLon::new(23.2, -106.4)));
+    let rid = app.session.borrow_mut().save_route(&route).unwrap().id;
+    let t0 = chrono::Utc::now();
+    let data = RoutingRunData {
+        depart: t0,
+        dest: LatLon::new(23.2, -106.4),
+        polar: "Cruiser".into(),
+        currents: None,
+        tracks: vec![HistoryModelTrack {
+            source: Source::Gfs,
+            forecast_run: Some(t0),
+            arrives: true,
+            nodes: vec![
+                Node { pos: LatLon::new(24.1, -110.3), time: t0, cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 12.0, twd: 320.0, motoring: false, current: (0.0, 0.0) },
+                Node { pos: LatLon::new(23.2, -106.4), time: t0 + chrono::Duration::hours(24), cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 16.0, twd: 310.0, motoring: false, current: (0.0, 0.0) },
+            ],
+        }],
+    };
+    let run_id = app.session.borrow().save_routing_run(rid, "route", &data).unwrap();
+    let open = call(&app, "route_history_open", &json!({ "run_id": run_id }));
+    assert_eq!(open["ok"], true);
+
+    let res = call(&app, "router_export_gpx", &json!({ "path": tmp.to_string_lossy() }));
+    assert!(res["waypoints"].as_u64() >= Some(2), "unexpected result: {res}");
+    let xml = std::fs::read_to_string(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(xml.contains("<rtept"));
+    assert!(xml.contains("<time>"));
+    assert!(xml.contains("<cmt>"));
+}
+
+#[test]
 fn one_field_colours_the_sea_and_wave_arrows_go_over_either() {
     let app = app();
     let page = || call(&app, "weather_page", &Value::Null);

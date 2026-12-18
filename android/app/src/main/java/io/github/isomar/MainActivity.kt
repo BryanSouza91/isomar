@@ -148,6 +148,10 @@ class MainActivity : ComponentActivity() {
                 val id = parts.getOrNull(1)?.toLongOrNull() ?: return
                 Model.saveAs((parts.getOrNull(2)?.ifEmpty { null } ?: "route") + ".gpx") { path -> Model.send("gpx_export", Model.args("id" to id, "path" to path)) }
             }
+            kind.startsWith("router-gpx:") -> {
+                val i = kind.removePrefix("router-gpx:").toIntOrNull() ?: 0
+                Model.saveAs("routed.gpx") { path -> Model.send("router_export_gpx", Model.args("i" to i, "path" to path)) }
+            }
         }
     }
 

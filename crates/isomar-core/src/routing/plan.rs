@@ -99,6 +99,73 @@ pub fn route_points(nodes: &[Node], land: Option<&dyn Land>, tol_nm: f64) -> Vec
     out
 }
 
+/// Exports `nodes` as a Garmin-ready GPX 1.1 route without artificial `OCEAN_LEG_NM` subdivisions.
+/// Keeps every tack/gybe and bends exceeding `tol_nm`, writing `<time>` and `<cmt>` with
+/// ETA, TWS, TWD, SOG, and Sail/Motor mode. Returns `(gpx_xml, waypoint_count)`.
+pub fn routed_gpx(name: &str, depart: DateTime<Utc>, nodes: &[Node], land: Option<&dyn Land>, tol_nm: f64) -> (String, usize) {
+    let n = nodes.len();
+    let kept: Vec<usize> = if n < 3 {
+        (0..n).collect()
+    } else {
+        let mut keep = vec![false; n];
+        keep[0] = true;
+        keep[n - 1] = true;
+        let mut side: Option<f64> = None;
+        for i in 1..n {
+            let b = &nodes[i];
+            if b.motoring || b.time <= nodes[i - 1].time {
+                continue;
+            }
+            let angle = signed_angle(b.twd, b.heading);
+            if angle.abs() > 5.0 && angle.abs() < 175.0 {
+                if side.is_some_and(|before| before.signum() != angle.signum()) {
+                    keep[i - 1] = true;
+                }
+                side = Some(angle);
+            }
+        }
+        let fixed: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
+        let mut spans: Vec<(usize, usize)> = fixed.windows(2).map(|w| (w[0], w[1])).collect();
+        while let Some((a, b)) = spans.pop() {
+            if b - a < 2 {
+                continue;
+            }
+            let (pa, pb) = (nodes[a].pos, nodes[b].pos);
+            let (far, dev) = (a + 1..b)
+                .map(|i| (i, distance_to_segment_nm(&pa, &pb, &nodes[i].pos)))
+                .max_by(|x, y| x.1.total_cmp(&y.1))
+                .expect("a span has a point inside");
+            if dev <= tol_nm && !land.is_some_and(|l| l.blocked(&pa, &pb)) {
+                continue;
+            }
+            keep[far] = true;
+            spans.push((a, far));
+            spans.push((far, b));
+        }
+        (0..n).filter(|&i| keep[i]).collect()
+    };
+    let points: Vec<crate::nav::gpx::RichRoutePoint> = kept
+        .iter()
+        .enumerate()
+        .map(|(k, &idx)| {
+            let node = &nodes[idx];
+            let label = if k == 0 {
+                "DEP".to_string()
+            } else if k + 1 == kept.len() {
+                "ARR".to_string()
+            } else {
+                format!("WP{k:02}")
+            };
+            let mode = if node.motoring { "Motor" } else { "Sail" };
+            let eta = node.time.format("%Y-%m-%d %H:%MZ").to_string();
+            let comment = format!("{eta} TWS {:.0}kn TWD {:03.0}deg SOG {:.1}kn {mode}", node.tws_kn, node.twd.rem_euclid(360.0), node.sog_kn);
+            crate::nav::gpx::RichRoutePoint { name: label, pos: node.pos, time: Some(node.time), comment }
+        })
+        .collect();
+    let count = points.len();
+    (crate::nav::gpx::write_rich_route(name, Some(depart), &points), count)
+}
+
 /// When a plan leaves and ends, kept beside its blob so a list of routes need not read the plan.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlanTimes {
@@ -557,5 +624,29 @@ mod tests {
             let (d, _) = w[0].geodesic_to(&w[1]);
             assert!(d <= OCEAN_LEG_NM + 0.5, "sub-leg {d} nm exceeded OCEAN_LEG_NM");
         }
+    }
+
+    #[test]
+    fn routed_gpx_writes_rich_garmin_route_without_ocean_subdivisions() {
+        let mut a = node(48.39, -4.49, 0);
+        let mut b = node(40.7128, -74.0060, 400);
+        for n in [&mut a, &mut b] {
+            n.tws_kn = 15.0;
+            n.twd = 270.0;
+            n.sog_kn = 6.5;
+            n.motoring = false;
+        }
+        let path = vec![a, b];
+        let (xml, count) = routed_gpx("Test", path[0].time, &path, None, 0.5);
+        assert_eq!(count, 2, "routed_gpx should not insert OCEAN_LEG_NM subdivisions");
+        assert!(xml.contains("<time>"));
+        assert!(xml.contains("<cmt>"));
+        assert!(xml.contains("TWS 15kn"));
+        assert!(xml.contains("TWD 270deg"));
+        assert!(xml.contains("SOG 6.5kn"));
+        assert!(xml.contains("Sail"));
+        assert!(xml.contains("<name>DEP</name>"));
+        assert!(xml.contains("<name>ARR</name>"));
+        assert_eq!(crate::nav::gpx::parse(&xml).unwrap().routes[0].points.len(), 2);
     }
 }
