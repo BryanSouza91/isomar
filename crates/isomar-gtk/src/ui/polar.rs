@@ -7,12 +7,12 @@
 
 use super::app::AppState;
 use super::show_error;
-use crate::core::routing::polar::{EDITOR_TWS, Polar};
+use crate::core::routing::polar::Polar;
 use crate::i18n::{gettext, gettext_f};
 use adw::prelude::*;
 use isomar_app::polars::{PolarList, PolarRow};
 use isomar_app::vm::performance::Observed;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
 
@@ -177,7 +177,8 @@ fn selected_row(s: &State) -> Option<&PolarRow> {
 /// The editor shows polar `id`: its speeds, and what the log learnt when it is the active one.
 fn show_polar(app: &AppState, s: &mut State, id: &str) {
     s.id = id.to_string();
-    s.polar = isomar_app::polars::library().load(id).unwrap_or_else(Polar::generic_cruiser).resampled(&EDITOR_TWS);
+    s.polar = isomar_app::polars::library().load(id).unwrap_or_else(Polar::generic_cruiser);
+    s.col = s.col.min(s.polar.tws.len().saturating_sub(1));
     s.observed = if s.list.active == id { isomar_app::vm::performance::observed(app) } else { None };
     s.dirty = false;
     s.hover = None;
@@ -230,13 +231,15 @@ pub fn open(app: &Rc<AppState>) {
     body.append(&hint);
 
     let toggles = adw::ToggleGroup::new();
-    toggles.set_homogeneous(true);
-    for (i, w) in EDITOR_TWS.iter().enumerate() {
-        toggles.add(adw::Toggle::builder().name(i.to_string()).label(gettext_f("{n} kn", &[("n", &format!("{w:.0}"))])).build());
-    }
-    toggles.set_active(state.borrow().col as u32);
+    toggles.set_homogeneous(false);
     toggles.set_halign(gtk::Align::Center);
-    body.append(&toggles);
+    let toggles_scroll = gtk::ScrolledWindow::builder()
+        .child(&toggles)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .build();
+    body.append(&toggles_scroll);
 
     let area = gtk::DrawingArea::builder().content_width(360).content_height(320).hexpand(true).vexpand(true).build();
     let readout = gtk::Label::builder().xalign(0.5).build();
@@ -247,10 +250,24 @@ pub fn open(app: &Rc<AppState>) {
     body.append(&readout);
     body.append(&vmg);
 
+    let shown_tws: Rc<RefCell<Vec<f64>>> = Rc::default();
+    let syncing_toggles = Rc::new(Cell::new(false));
     let refresh = {
-        let (state, readout, vmg) = (state.clone(), readout.clone(), vmg.clone());
+        let (state, readout, vmg, toggles, shown_tws, syncing_toggles) = (state.clone(), readout.clone(), vmg.clone(), toggles.clone(), shown_tws.clone(), syncing_toggles.clone());
         Rc::new(move || {
-            let s = state.borrow();
+            let mut s = state.borrow_mut();
+            if *shown_tws.borrow() != s.polar.tws {
+                syncing_toggles.set(true);
+                toggles.remove_all();
+                for (i, w) in s.polar.tws.iter().enumerate() {
+                    let num = format!("{w:.1}").trim_end_matches('0').trim_end_matches('.').to_string();
+                    toggles.add(adw::Toggle::builder().name(i.to_string()).label(gettext_f("{n} kn", &[("n", &num)])).build());
+                }
+                s.col = s.col.min(s.polar.tws.len().saturating_sub(1));
+                toggles.set_active(s.col as u32);
+                *shown_tws.borrow_mut() = s.polar.tws.clone();
+                syncing_toggles.set(false);
+            }
             let tws = s.polar.tws[s.col];
             let row = s.drag.as_ref().map(|d| d.row).or(s.hover);
             readout.set_text(&match row {
@@ -275,11 +292,14 @@ pub fn open(app: &Rc<AppState>) {
         area.set_draw_func(move |a, cr, w, h| draw(a, cr, w as f64, h as f64, &state.borrow()));
     }
     {
-        let (state, area, refresh) = (state.clone(), area.downgrade(), refresh.clone());
+        let (state, area, refresh, syncing_toggles) = (state.clone(), area.downgrade(), refresh.clone(), syncing_toggles.clone());
         toggles.connect_active_notify(move |t| {
+            if syncing_toggles.get() {
+                return;
+            }
             {
                 let mut s = state.borrow_mut();
-                s.col = (t.active() as usize).min(EDITOR_TWS.len() - 1);
+                s.col = (t.active() as usize).min(s.polar.tws.len().saturating_sub(1));
                 s.hover = None;
             }
             refresh();
@@ -666,7 +686,8 @@ pub fn open(app: &Rc<AppState>) {
             let Some(p) = isomar_app::core::routing::library::original(&id) else { return };
             {
                 let mut s = state.borrow_mut();
-                s.polar = p.resampled(&EDITOR_TWS);
+                s.polar = p;
+                s.col = s.col.min(s.polar.tws.len().saturating_sub(1));
                 s.dirty = true;
             }
             redraw();
@@ -913,6 +934,7 @@ fn draw(area: &gtk::DrawingArea, cr: &cairo::Context, w: f64, h: f64, s: &State)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::routing::polar::EDITOR_TWS;
 
     fn layout() -> Layout {
         Layout::new(500.0, 440.0)

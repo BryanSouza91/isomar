@@ -295,6 +295,15 @@ impl NavStore {
         Ok(())
     }
 
+    /// Links a saved weather route plan to its parent source route.
+    pub fn set_plan_source(&self, route_id: i64, source_route_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE route_plans SET source_route_id=?2 WHERE route_id=?1",
+            params![route_id, source_route_id],
+        )?;
+        Ok(())
+    }
+
     pub fn plan(&self, route_id: i64) -> Result<Option<Vec<u8>>> {
         self.conn.query_row("SELECT data FROM route_plans WHERE route_id=?1", params![route_id], |r| r.get(0)).optional()
     }
