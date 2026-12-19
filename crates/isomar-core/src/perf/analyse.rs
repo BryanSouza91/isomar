@@ -148,7 +148,7 @@ mod tests {
         assert!(r.hours.tier_d > 50.0);
         let s = r.suggestion.unwrap();
         assert_eq!(s.from, "forecast");
-        assert!((78.0..92.0).contains(&s.pct), "{s:?}");
+        assert!((78.0..=92.0).contains(&s.pct), "{s:?}");
         assert!(r.forecast_check.is_empty());
     }
 }

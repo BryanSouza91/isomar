@@ -149,7 +149,9 @@ impl Polar {
     /// headings in one wind).
     pub fn at_wind(&self, tws: f64) -> AtWind<'_> {
         let tws = tws.max(0.0);
-        AtWind { twa: &self.twa, speeds: (0..self.twa.len()).map(|row| self.row_speed(row, tws)).collect() }
+        let speeds: Vec<f64> = (0..self.twa.len()).map(|row| self.row_speed(row, tws)).collect();
+        let tangents = pchip_tangents(&self.twa, &speeds);
+        AtWind { twa: &self.twa, speeds, tangents }
     }
 
     /// Row `row` of the table at `tws` (not negative): see `speed`.
@@ -158,31 +160,41 @@ impl Polar {
         if tws <= self.tws[0] {
             return r[0] * tws / self.tws[0].max(1e-9);
         }
-        let (j0, j1, tw) = bracket(&self.tws, tws);
-        r[j0] + (r[j1] - r[j0]) * tw
+        pchip_eval_1d(&self.tws, r, tws)
     }
 
-    /// Boat speed in knots. `twa` may be any angle (it is folded to 0..180).
-    /// Beyond the table's wind speeds the last column is used; below its
-    /// first the speed falls linearly to nothing in no wind. Angles beyond
-    /// the table's ends use the nearest row.
+    /// Boat speed in knots, using Fritsch-Carlson monotone cubic Hermite (PCHIP) interpolation
+    /// in both wind speed and wind angle (smooth C1 curves with zero overshoot).
+    /// `twa` may be any angle (it is folded to 0..180). Beyond the table's wind speeds the last
+    /// column is used; below its first the speed falls linearly to nothing in no wind. Angles
+    /// beyond the table's ends use the nearest row.
     pub fn speed(&self, twa: f64, tws: f64) -> f64 {
         let a = {
             let m = twa.rem_euclid(360.0);
             if m > 180.0 { 360.0 - m } else { m }
         };
         let tws = tws.max(0.0);
-        let (i0, i1, ta) = bracket(&self.twa, a);
-        let col = |row: usize| self.row_speed(row, tws);
-        col(i0) + (col(i1) - col(i0)) * ta
+        let (i0, i1, t) = bracket(&self.twa, a);
+        if i0 == i1 {
+            return self.row_speed(i0, tws).max(0.0);
+        }
+        let y0 = self.row_speed(i0, tws);
+        let y1 = self.row_speed(i1, tws);
+        if self.twa.len() == 2 {
+            return (y0 + (y1 - y0) * t).max(0.0);
+        }
+        let m0 = pchip_tangent_at_fn(&self.twa, i0, |r| self.row_speed(r, tws));
+        let m1 = pchip_tangent_at_fn(&self.twa, i1, |r| self.row_speed(r, tws));
+        hermite(self.twa[i1] - self.twa[i0], y0, y1, m0, m1, t)
     }
 
     /// The best angle and speed made good to windward or downwind at a wind speed.
     pub fn best_vmg(&self, tws: f64, upwind: bool) -> (f64, f64) {
+        let at = self.at_wind(tws);
         let mut best = (0.0, 0.0);
         let mut a = 0.0;
         while a <= 180.0 {
-            let vmg = self.speed(a, tws) * if upwind { a.to_radians().cos() } else { -a.to_radians().cos() };
+            let vmg = at.speed(a) * if upwind { a.to_radians().cos() } else { -a.to_radians().cos() };
             if vmg > best.1 {
                 best = (a, vmg);
             }
@@ -192,11 +204,11 @@ impl Polar {
     }
 }
 
-/// The two table indices around `x` and the weight of the second.
-/// A polar at one wind speed (`Polar::at_wind`).
+/// A polar at one wind speed (`Polar::at_wind`), with precomputed PCHIP tangents along TWA.
 pub struct AtWind<'a> {
     twa: &'a [f64],
     speeds: Vec<f64>,
+    tangents: Vec<f64>,
 }
 
 impl AtWind<'_> {
@@ -206,9 +218,94 @@ impl AtWind<'_> {
             let m = twa.rem_euclid(360.0);
             if m > 180.0 { 360.0 - m } else { m }
         };
-        let (i0, i1, ta) = bracket(self.twa, a);
-        self.speeds[i0] + (self.speeds[i1] - self.speeds[i0]) * ta
+        pchip_eval_with_tangents(self.twa, &self.speeds, &self.tangents, a)
     }
+}
+
+/// Evaluates the cubic Hermite polynomial on `[0, h]` at normalized `t in [0, 1]`.
+#[inline]
+fn hermite(h: f64, y0: f64, y1: f64, m0: f64, m1: f64, t: f64) -> f64 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    (h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1).max(0.0)
+}
+
+/// One-sided 3-point endpoint tangent, clamped to preserve monotonicity.
+#[inline]
+fn pchip_endpoint(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
+    let mut d = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+    if d.signum() != d0.signum() || d0 == 0.0 {
+        d = 0.0;
+    } else if d0.signum() != d1.signum() && d.abs() > 3.0 * d0.abs() {
+        d = 3.0 * d0;
+    }
+    d
+}
+
+/// Computes the exact Fritsch-Carlson / PCHIP tangent at knot `i` in O(1) with zero allocations.
+#[inline]
+fn pchip_tangent_at_fn(xs: &[f64], i: usize, y: impl Fn(usize) -> f64) -> f64 {
+    let n = xs.len();
+    if n <= 1 {
+        return 0.0;
+    }
+    if n == 2 {
+        return (y(1) - y(0)) / (xs[1] - xs[0]).max(1e-12);
+    }
+    if i == 0 {
+        let h0 = (xs[1] - xs[0]).max(1e-12);
+        let h1 = (xs[2] - xs[1]).max(1e-12);
+        let (y0, y1, y2) = (y(0), y(1), y(2));
+        return pchip_endpoint(h0, h1, (y1 - y0) / h0, (y2 - y1) / h1);
+    }
+    if i == n - 1 {
+        let h0 = (xs[n - 1] - xs[n - 2]).max(1e-12);
+        let h1 = (xs[n - 2] - xs[n - 3]).max(1e-12);
+        let (yn1, yn2, yn3) = (y(n - 1), y(n - 2), y(n - 3));
+        return pchip_endpoint(h0, h1, (yn1 - yn2) / h0, (yn2 - yn3) / h1);
+    }
+    let hl = (xs[i] - xs[i - 1]).max(1e-12);
+    let hr = (xs[i + 1] - xs[i]).max(1e-12);
+    let yi = y(i);
+    let dl = (yi - y(i - 1)) / hl;
+    let dr = (y(i + 1) - yi) / hr;
+    if dl * dr > 0.0 {
+        let w1 = 2.0 * hr + hl;
+        let w2 = hr + 2.0 * hl;
+        (w1 + w2) / (w1 / dl + w2 / dr)
+    } else {
+        0.0
+    }
+}
+
+/// Computes Fritsch-Carlson / PCHIP monotone cubic Hermite tangents for strictly increasing `xs`.
+fn pchip_tangents(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    (0..xs.len()).map(|i| pchip_tangent_at_fn(xs, i, |k| ys[k])).collect()
+}
+
+fn pchip_eval_with_tangents(xs: &[f64], ys: &[f64], m: &[f64], x: f64) -> f64 {
+    let (i0, i1, t) = bracket(xs, x);
+    if i0 == i1 {
+        return ys[i0].max(0.0);
+    }
+    hermite(xs[i1] - xs[i0], ys[i0], ys[i1], m[i0], m[i1], t)
+}
+
+fn pchip_eval_1d(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    let (i0, i1, t) = bracket(xs, x);
+    if i0 == i1 {
+        return ys[i0].max(0.0);
+    }
+    if xs.len() == 2 {
+        return (ys[i0] + (ys[i1] - ys[i0]) * t).max(0.0);
+    }
+    let m0 = pchip_tangent_at_fn(xs, i0, |k| ys[k]);
+    let m1 = pchip_tangent_at_fn(xs, i1, |k| ys[k]);
+    hermite(xs[i1] - xs[i0], ys[i0], ys[i1], m0, m1, t)
 }
 
 fn bracket(axis: &[f64], x: f64) -> (usize, usize, f64) {
@@ -275,9 +372,46 @@ mod tests {
         let p = Polar::parse(TABLE).unwrap();
         assert_eq!(p.speed(90.0, 6.0), 5.0);
         assert_eq!(p.speed(90.0, 10.0), 8.0);
+        // Only two TWS columns -> linear in TWS.
         assert!((p.speed(90.0, 8.0) - 6.5).abs() < 1e-9);
-        assert!((p.speed(45.0, 6.0) - 2.5).abs() < 1e-9, "halfway between 0 and 5");
-        assert!((p.speed(135.0, 10.0) - 6.5).abs() < 1e-9);
+        // Three TWA rows (0 -> 5 -> 3) -> monotone cubic Hermite stays within [0, 5] and curves smoothly toward peak.
+        let mid_up = p.speed(45.0, 6.0);
+        assert!(mid_up > 2.5 && mid_up < 5.0, "expected smooth curve above chord, got {mid_up}");
+        let mid_down = p.speed(135.0, 10.0);
+        assert!(mid_down > 5.0 && mid_down < 8.0, "expected monotone curve in (5, 8), got {mid_down}");
+    }
+
+    #[test]
+    fn pchip_is_exact_at_knots_monotone_and_c1_smooth() {
+        let p = Polar::generic_cruiser();
+        // Exact at every table knot.
+        for (i, &a) in p.twa.iter().enumerate() {
+            for (j, &w) in p.tws.iter().enumerate() {
+                assert!((p.speed(a, w) - p.speeds[i][j]).abs() < 1e-9, "knot ({a}, {w})");
+            }
+        }
+        // Monotone (no overshoot) on every TWA interval at every TWS column.
+        for &w in &p.tws {
+            let at = p.at_wind(w);
+            for i in 0..p.twa.len() - 1 {
+                let (a0, a1) = (p.twa[i], p.twa[i + 1]);
+                let (y0, y1) = (at.speed(a0), at.speed(a1));
+                let (lo, hi) = (y0.min(y1) - 1e-9, y0.max(y1) + 1e-9);
+                for k in 1..10 {
+                    let a = a0 + (a1 - a0) * (k as f64 / 10.0);
+                    let y = at.speed(a);
+                    assert!(y >= lo && y <= hi, "overshoot at twa={a}, tws={w}: {y} not in [{lo}, {hi}]");
+                }
+            }
+        }
+        // C1 continuity across interior TWA knots.
+        let at = p.at_wind(12.0);
+        let eps = 1e-5;
+        for &a in &p.twa[1..p.twa.len() - 1] {
+            let dl = (at.speed(a) - at.speed(a - eps)) / eps;
+            let dr = (at.speed(a + eps) - at.speed(a)) / eps;
+            assert!((dl - dr).abs() < 1e-3, "discontinuous slope at twa={a}: {dl} vs {dr}");
+        }
     }
 
     #[test]

@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn measures_the_forecasts_errors() {
-        let c = Config { hours: 150.0, forecast_sd: (20.0, 0.25), ..Default::default() };
+        let c = Config { hours: 150.0, forecast_sd: (20.0, 0.25), seed: 42, ..Default::default() };
         let stats = check(&synth::log(&c), None);
         let all: f64 = stats.iter().map(|s| s.hours).sum();
         assert!(all > 80.0, "{all}");

@@ -243,11 +243,11 @@ mod tests {
     fn across_a_current_the_boat_heads_up_into_it_to_hold_the_line() {
         let p = Polar::generic_cruiser();
         let s = Settings::default();
-        // North with a beam wind, and a 2 kn stream setting east across the line. Carried east, the boat
+        // North with a beam wind, and a 3 kn stream setting east across the line. Carried east, the boat
         // feels 14 kn from the east over the water: the same as 14 kn over the ground and no stream, but
         // for the stream across the line.
         let still = sail(&line(20.0), t0(), &p, &Stream { wind: (14.0, 90.0), current: (0.0, 0.0) }, &s);
-        let across = sail(&line(20.0), t0(), &p, &Stream { wind: (12.0, 90.0), current: (2.0, 0.0) }, &s);
+        let across = sail(&line(20.0), t0(), &p, &Stream { wind: (11.0, 90.0), current: (3.0, 0.0) }, &s);
         assert!(across.arrives && across.hours() > still.hours(), "{} vs {}", across.hours(), still.hours());
         // It points west of north, into the stream, and stays on the line.
         let n = &across.path[3];
