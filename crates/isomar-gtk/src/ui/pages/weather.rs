@@ -207,7 +207,8 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
             if syncing.get() {
                 return;
             }
-            if let Some(id) = ids.borrow().get(c.selected() as usize) {
+            let id = ids.borrow().get(c.selected() as usize).cloned();
+            if let Some(id) = id {
                 isomar_app::api::call(&app, "weather_show_model", &json!({ "model": id }));
             }
         });
