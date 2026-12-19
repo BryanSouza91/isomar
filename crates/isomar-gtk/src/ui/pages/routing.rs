@@ -77,9 +77,15 @@ fn forecast_rows(app: &Rc<AppState>, rows: &Rows) -> (Rc<dyn Fn() -> Vec<Source>
                     Some((run, (_, end))) => {
                         let end = end.with_timezone(&Local).format("%a %d %b %H:%M").to_string();
                         row.set_subtitle(&gettext_f("Run {run}, until {end}", &[("run", &run.format("%H UTC").to_string()), ("end", &end)]));
-                        badge.set_label(&gettext_f("{h} h old", &[("h", &(Utc::now() - run).num_hours().max(0).to_string())]));
+                        let h = (Utc::now() - run).num_hours().max(0);
                         let stale = w.store_of(*src).and_then(isomar_app::weather::layer::forecast_age).is_some_and(|a| a > chrono::Duration::hours(isomar_app::weather::layer::STALE_AFTER_HOURS));
-                        if stale { badge.remove_css_class("fresh") } else { badge.add_css_class("fresh") }
+                        if stale {
+                            badge.set_label(&gettext_f("Stale · {h}h old", &[("h", &h.to_string())]));
+                            badge.remove_css_class("fresh");
+                        } else {
+                            badge.set_label(&gettext_f("{h}h old", &[("h", &h.to_string())]));
+                            badge.add_css_class("fresh");
+                        }
                         badge.set_visible(true);
                     }
                     None => {
@@ -597,7 +603,7 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
 
     // The results of a best-departure search.
     let results = adw::PreferencesGroup::builder().title(gettext("Best departures")).visible(false).build();
-    let compare = gtk::Button::builder().label(gettext("Compare")).tooltip_text(gettext("Compare the statistics of the best three and the selected departure")).css_classes(["flat"]).valign(gtk::Align::Center).build();
+    let compare = gtk::Button::builder().label(gettext("Compare")).tooltip_text(gettext("Compare the statistics of the best six and the selected departure")).css_classes(["flat"]).valign(gtk::Align::Center).build();
     results.set_header_suffix(Some(&compare));
     let summary = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).margin_bottom(6).build();
     results.add(&summary);

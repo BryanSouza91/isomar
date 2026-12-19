@@ -301,8 +301,10 @@ pub fn stats(app: &AppState) -> Option<(Vec<String>, Vec<crate::vm::stats::Secti
 pub struct HistoryRow {
     pub id: i64,
     pub created: String,
+    pub created_ts: i64,
     pub kind: String,
     pub depart: String,
+    pub depart_ts: i64,
     pub models: String,
     pub polar: String,
     pub summary: String,
@@ -322,8 +324,10 @@ pub fn history_list(app: &AppState, route_id: i64) -> Vec<HistoryRow> {
             HistoryRow {
                 id: h.id,
                 created: h.created_at.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string(),
+                created_ts: h.created_at.timestamp(),
                 kind,
                 depart: local(h.depart),
+                depart_ts: h.depart.timestamp(),
                 models: h.models,
                 polar: h.polar,
                 summary,

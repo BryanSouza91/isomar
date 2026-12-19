@@ -110,6 +110,21 @@ pub struct Settings {
     pub cruising_region: Option<CruisingRegion>,
     /// Default to routing strictly from cached weather/currents without downloading.
     pub routing_cached_only: bool,
+    /// Sort order for weather routes and cached runs inside the Passage page dropdowns.
+    pub passage_sort: RouteSort,
+    /// Default forecast length in days when syncing the saved cruising region (7, 10, or 14).
+    pub cruising_region_days: u32,
+}
+
+/// How child weather routes and cached runs under a source route are sorted on the Passage page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteSort {
+    /// Newest saved route or cached run first.
+    #[default]
+    Recent,
+    /// Earliest departure time first.
+    Departure,
 }
 
 /// A saved bounding box for reusable regional weather downloads.
@@ -230,6 +245,8 @@ impl Default for Settings {
             enc_max_band: None,
             cruising_region: None,
             routing_cached_only: false,
+            passage_sort: RouteSort::default(),
+            cruising_region_days: 7,
         }
     }
 }

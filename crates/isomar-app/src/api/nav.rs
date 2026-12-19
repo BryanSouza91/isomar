@@ -181,6 +181,14 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                 Err(e) => error(e.to_string()),
             }
         }
+        "passage_sort" => {
+            let sort = match s(args, "sort").as_str() {
+                "departure" => crate::core::config::RouteSort::Departure,
+                _ => crate::core::config::RouteSort::Recent,
+            };
+            crate::vm::passage::set_sort(app, sort);
+            json!({ "sort": if sort == crate::core::config::RouteSort::Departure { "departure" } else { "recent" } })
+        }
         "vessel_get" => vessel_json(app, i(args, "id") as u32),
         // Where a position is on the chart, in points from its top left (scripted checks tap there).
         "screen_of" => match app.canvas.screen_of(&LatLon::new(f(args, "lat"), f(args, "lon"))) {

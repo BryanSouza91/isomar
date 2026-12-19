@@ -173,6 +173,10 @@ pub struct PlanTimes {
     /// When the path ends: the arrival, or where the forecast ended when it does not arrive.
     pub end: DateTime<Utc>,
     pub arrives: bool,
+    /// The source route this weather route was computed from, if known.
+    pub source_route_id: Option<i64>,
+    /// When this weather route plan was saved, for recency sorting.
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,7 +285,7 @@ impl RoutePlan {
     }
 
     pub fn times(&self) -> PlanTimes {
-        PlanTimes { depart: self.depart, end: self.end(), arrives: self.arrives }
+        PlanTimes { depart: self.depart, end: self.end(), arrives: self.arrives, source_route_id: None, created_at: None }
     }
 
     /// The model run the forecast came from.

@@ -17,7 +17,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const HORIZONS: [(u32, &str); 4] = [(24, "1 day"), (72, "3 days"), (120, "5 days"), (168, "7 days")];
+pub const HORIZONS: [(u32, &str); 6] = [
+    (24, "1 day"),
+    (72, "3 days"),
+    (120, "5 days"),
+    (168, "7 days"),
+    (240, "10 days"),
+    (336, "14 days"),
+];
+/// Forecast lengths offered when syncing the saved cruising region.
+pub const REGION_DAYS: [u32; 3] = [7, 10, 14];
 pub const STEPS: [u32; 3] = [1, 3, 6];
 pub const GROUPS: [(Group, &str, bool); 6] = [
     (Group::Wind, "Wind", true),
@@ -78,12 +87,19 @@ pub fn estimate(req: Option<&Request>) -> Estimate {
     if !req.source.covers(a.south, a.west, a.north, a.east) {
         return Estimate { missing: gettext_f("{model} does not cover this area", &[("model", req.source.label())]), ..estimate(None) };
     }
+    let mut notes = Vec::new();
+    if !missing.is_empty() {
+        notes.push(gettext_f("{model} has no {what}", &[("model", req.source.label()), ("what", &missing.join(", "))]));
+    }
+    if req.horizon_hours > req.source.max_hours() {
+        notes.push(gettext_f("{model} reaches {d} days", &[("model", req.source.label()), ("d", &(req.source.max_hours() / 24).to_string())]));
+    }
     Estimate {
         source: if p.description.is_empty() { dash() } else { p.description.split(", run").next().unwrap_or("").to_string() },
         run: format!("{}Z", p.run.format("%Y-%m-%d %H")),
         size: if p.is_empty() { dash() } else { format!("≈ {}", format_bytes(p.est_bytes)) },
         files: p.jobs.len().to_string(),
-        missing: if missing.is_empty() { String::new() } else { gettext_f("{model} has no {what}", &[("model", req.source.label()), ("what", &missing.join(", "))]) },
+        missing: notes.join("; "),
         ok: !p.is_empty(),
     }
 }
@@ -208,6 +224,8 @@ pub struct ModelChoice {
     pub detail: String,
     pub loaded: bool,
     pub shown: bool,
+    pub age_hours: Option<i64>,
+    pub stale: bool,
 }
 
 pub fn model_choices(app: &AppState) -> Vec<ModelChoice> {
@@ -222,6 +240,9 @@ pub fn model_choices(app: &AppState) -> Vec<ModelChoice> {
                 Source::IconEu => gettext("DWD's regional model, about 7 km, Europe and the Mediterranean only, to 5 days: the coast's effect on the wind. Routes on it go on with GFS outside its area and after it ends; downloads cover all of Europe."),
             };
             let store = w.store_of(s);
+            let age = store.and_then(crate::weather::layer::forecast_age);
+            let age_hours = age.map(|a| a.num_hours().max(0));
+            let stale = age.is_some_and(|a| a > Duration::hours(crate::weather::layer::STALE_AFTER_HOURS));
             let detail = match store.and_then(|st| st.latest_run().zip(st.wind_range())) {
                 Some((run, (_, end))) => gettext_f(
                     "Run {run}, until {end}. {about}",
@@ -229,21 +250,22 @@ pub fn model_choices(app: &AppState) -> Vec<ModelChoice> {
                 ),
                 None => about.clone(),
             };
-            ModelChoice { id: s.id().to_string(), label: s.label().to_string(), about, detail, loaded: store.is_some(), shown: s == w.source }
+            ModelChoice { id: s.id().to_string(), label: s.label().to_string(), about, detail, loaded: store.is_some(), shown: s == w.source, age_hours, stale }
         })
         .collect()
 }
 
-/// Downloads 7 days of wind, gusts, pressure, and waves (where available) for the saved cruising
-/// region across the selected routing models (or the currently shown model).
+/// Downloads `Settings::cruising_region_days` (default 7, up to 14) days of wind, gusts, pressure,
+/// and waves (where available) for the saved cruising region across the selected routing models.
 pub async fn sync_cruising_region(app: &Rc<AppState>) {
     let Some(cr) = app.settings.borrow().cruising_region.filter(|r| r.is_valid()) else {
         app.toast(&gettext("Set a cruising region first."));
         return;
     };
-    let sources: Vec<Source> = {
+    let (sources, days): (Vec<Source>, u32) = {
         let s = app.settings.borrow();
-        if s.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { s.routing_sources.clone() }
+        let srcs = if s.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { s.routing_sources.clone() };
+        (srcs, s.cruising_region_days.clamp(1, 14))
     };
     let area = cr.to_area().outward(2.0);
     let mut synced = 0usize;
@@ -259,7 +281,7 @@ pub async fn sync_cruising_region(app: &Rc<AppState>) {
             source: src,
             area,
             groups,
-            horizon_hours: 168.min(src.max_hours()),
+            horizon_hours: (days * 24).min(src.max_hours()),
             step_hours: 3,
         };
         if run_download(app, req).await {
@@ -407,5 +429,26 @@ mod tests {
         assert!(explain(&DlError::NotAvailable("x".into())).contains("published"));
         assert!(explain(&DlError::Http("timeout".into())).contains("timeout"));
         assert!(explain(&DlError::Throttled("x".into())).contains("few minutes"));
+    }
+
+    #[test]
+    fn ten_and_fourteen_day_horizons_work_and_warn_for_regional_models() {
+        assert_eq!(HORIZONS[4].0, 240);
+        assert_eq!(HORIZONS[5].0, 336);
+        let mut c = choices();
+        c.horizon_index = 5;
+        let req = c.request().unwrap();
+        assert_eq!(req.horizon_hours, 336);
+        assert!(estimate(Some(&req)).missing.is_empty());
+
+        let mut icon = choices();
+        icon.source = Source::IconEu;
+        icon.north = "52".into();
+        icon.south = "43".into();
+        icon.west = "-5".into();
+        icon.east = "5".into();
+        icon.horizon_index = 4;
+        let e = estimate(icon.request().as_ref());
+        assert!(e.missing.contains("5 days"), "unexpected missing note: {}", e.missing);
     }
 }

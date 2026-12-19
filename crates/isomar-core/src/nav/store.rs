@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 pub struct NavStore {
     pub(crate) conn: Connection,
@@ -143,6 +143,13 @@ impl NavStore {
                 CREATE INDEX routing_runs_route ON routing_runs(source_route_id, created_at DESC);",
             )?;
         }
+        if v < 9 {
+            // Link saved weather routes back to their source route and record save time for Passage sorting.
+            conn.execute_batch(
+                "ALTER TABLE route_plans ADD COLUMN source_route_id INTEGER REFERENCES routes(id) ON DELETE SET NULL;
+                 ALTER TABLE route_plans ADD COLUMN created_at INTEGER;",
+            )?;
+        }
         if v < SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         }
@@ -265,8 +272,16 @@ impl NavStore {
 
     pub fn save_plan(&self, route_id: i64, data: &[u8], times: &PlanTimes) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO route_plans(route_id, data, depart, arrive, arrives) VALUES (?1,?2,?3,?4,?5)",
-            params![route_id, data, times.depart.timestamp(), times.end.timestamp(), times.arrives as i64],
+            "INSERT OR REPLACE INTO route_plans(route_id, data, depart, arrive, arrives, source_route_id, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                route_id,
+                data,
+                times.depart.timestamp(),
+                times.end.timestamp(),
+                times.arrives as i64,
+                times.source_route_id,
+                times.created_at.map(|t| t.timestamp()),
+            ],
         )?;
         Ok(())
     }
@@ -292,10 +307,12 @@ impl NavStore {
 
     /// The routes that have a plan, with its times (None for a plan saved before they were kept).
     pub fn plan_times(&self) -> Result<Vec<(i64, Option<PlanTimes>)>> {
-        let mut st = self.conn.prepare("SELECT route_id, depart, arrive, arrives FROM route_plans")?;
+        let mut st = self.conn.prepare("SELECT route_id, depart, arrive, arrives, source_route_id, created_at FROM route_plans")?;
         st.query_map([], |r| {
+            let source_route_id: Option<i64> = r.get(4)?;
+            let created_at = from_ts(r.get(5)?);
             let times = match (from_ts(r.get(1)?), from_ts(r.get(2)?), r.get::<_, Option<i64>>(3)?) {
-                (Some(depart), Some(end), Some(arrives)) => Some(PlanTimes { depart, end, arrives: arrives != 0 }),
+                (Some(depart), Some(end), Some(arrives)) => Some(PlanTimes { depart, end, arrives: arrives != 0, source_route_id, created_at }),
                 _ => None,
             };
             Ok((r.get(0)?, times))

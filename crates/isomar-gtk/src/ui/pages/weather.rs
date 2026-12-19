@@ -16,6 +16,8 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
     let forecast = adw::PreferencesGroup::builder().title(gettext("Forecast")).build();
     let summary = adw::ActionRow::builder().title(gettext("No forecast yet")).subtitle(gettext("Get weather for what is on screen, or draw an area on the chart.")).subtitle_lines(3).build();
     summary.add_prefix(&gtk::Image::from_icon_name("weather-few-clouds-symbolic"));
+    let age_badge = gtk::Label::builder().valign(gtk::Align::Center).css_classes(["stale-badge"]).visible(false).build();
+    summary.add_suffix(&age_badge);
     // The model shown, and routed on: each keeps its own forecast.
     let models = gtk::StringList::new(&[]);
     let model = adw::ComboRow::builder().title(gettext("Model")).model(&models).build();
@@ -68,6 +70,13 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
             isomar_app::api::call(&app, "weather_sync_region", &Value::Null);
         });
     }
+    let region_day_labels: Vec<String> = isomar_app::flows::weather::REGION_DAYS
+        .iter()
+        .map(|d| crate::i18n::gettext_f("{d} days", &[("d", &d.to_string())]))
+        .collect();
+    let region_day_model = gtk::StringList::new(&region_day_labels.iter().map(String::as_str).collect::<Vec<_>>());
+    let region_days = adw::ComboRow::builder().title(gettext("Forecast length")).model(&region_day_model).visible(false).build();
+    region.add(&region_days);
     region.add(&sync_region);
     let clear_region = adw::ButtonRow::builder().title(gettext("Clear cruising region")).start_icon_name("user-trash-symbolic").css_classes(["destructive-action"]).visible(false).build();
     {
@@ -182,6 +191,17 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
 
     let ids: Rc<RefCell<Vec<String>>> = Rc::default();
     {
+        let (app, syncing) = (app.clone(), syncing.clone());
+        region_days.connect_selected_notify(move |c| {
+            if syncing.get() {
+                return;
+            }
+            if let Some(&days) = isomar_app::flows::weather::REGION_DAYS.get(c.selected() as usize) {
+                isomar_app::api::call(&app, "weather_region_days_set", &json!({ "days": days }));
+            }
+        });
+    }
+    {
         let (app, syncing, ids) = (app.clone(), syncing.clone(), ids.clone());
         model.connect_selected_notify(move |c| {
             if syncing.get() {
@@ -227,19 +247,44 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
                     lines.push(format!("{a} – {b}"));
                 }
                 summary.set_subtitle(&lines.join("\n"));
+                if let Some(h) = w.get("age_hours").and_then(|v| v.as_i64()) {
+                    let stale = w.get("stale").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let badge_text = if stale {
+                        crate::i18n::gettext_f("Stale · {h}h old", &[("h", &h.to_string())])
+                    } else {
+                        crate::i18n::gettext_f("{h}h old", &[("h", &h.to_string())])
+                    };
+                    age_badge.set_label(&badge_text);
+                    if stale {
+                        age_badge.remove_css_class("fresh");
+                    } else {
+                        age_badge.add_css_class("fresh");
+                    }
+                    age_badge.set_visible(true);
+                } else {
+                    age_badge.set_visible(false);
+                }
             } else {
                 summary.set_title(&gettext("No forecast yet"));
                 summary.set_subtitle(&gettext("Get weather for what is on screen, or draw an area on the chart."));
+                age_badge.set_visible(false);
             }
             manage.set_visible(loaded);
             if let Some(label) = w.get("cruising_region").and_then(|r| r.get("label")).and_then(|v| v.as_str()) {
                 region_summary.set_title(label);
                 region_summary.set_subtitle(&gettext("Routes inside this box reuse one forecast download."));
+                let d = w.get("cruising_region_days").and_then(|v| v.as_u64()).unwrap_or(7) as u32;
+                let idx = isomar_app::flows::weather::REGION_DAYS.iter().position(|&x| x == d).unwrap_or(0) as u32;
+                syncing.set(true);
+                region_days.set_selected(idx);
+                syncing.set(false);
+                region_days.set_visible(true);
                 sync_region.set_visible(true);
                 clear_region.set_visible(true);
             } else {
                 region_summary.set_title(&gettext("Not set"));
                 region_summary.set_subtitle(&gettext("Set from the current chart view to reuse one forecast across all routes in the area."));
+                region_days.set_visible(false);
                 sync_region.set_visible(false);
                 clear_region.set_visible(false);
             }

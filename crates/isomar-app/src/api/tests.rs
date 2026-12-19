@@ -108,6 +108,22 @@ fn cruising_region_and_cached_only_defaults_work() {
 }
 
 #[test]
+fn passage_sort_weather_horizons_and_stale_threshold() {
+    let app = app();
+    assert_eq!(call(&app, "passage", &Value::Null)["sort"], "recent");
+    let res = call(&app, "passage_sort", &json!({ "sort": "departure" }));
+    assert_eq!(res["sort"], "departure");
+    assert_eq!(call(&app, "passage", &Value::Null)["sort"], "departure");
+
+    let w = call(&app, "weather_page", &Value::Null);
+    assert_eq!(w["stale_after_hours"], 12);
+    assert_eq!(w["horizons"].as_array().unwrap().len(), 6);
+    assert_eq!(w["cruising_region_days"], 7);
+    assert_eq!(call(&app, "weather_region_days_set", &json!({ "days": 14 }))["days"], 14);
+    assert_eq!(call(&app, "weather_page", &Value::Null)["cruising_region_days"], 14);
+}
+
+#[test]
 fn routing_history_list_open_compare_and_delete() {
     use crate::core::routing::history::{HistoryModelTrack, RoutingRunData};
     use crate::core::routing::isochrone::Node;

@@ -65,6 +65,10 @@ fn weather_page(app: &AppState) -> Value {
             "label": label,
         })
     });
+    let cruising_region_days = app.settings.borrow().cruising_region_days.clamp(1, 14);
+    let age = crate::weather::layer::forecast_age(&w.store);
+    let age_hours = age.map(|a| a.num_hours().max(0));
+    let stale = age.is_some_and(|a| a > chrono::Duration::hours(crate::weather::layer::STALE_AFTER_HOURS));
     json!({
         "model": w.source.id(),
         "model_label": w.source.label(),
@@ -73,9 +77,14 @@ fn weather_page(app: &AppState) -> Value {
         "loaded": !w.store.is_empty(),
         "fields": w.store.field_count(),
         "run": w.store.latest_run().map(|r| r.format("%d %b %H UTC").to_string()),
+        "age_hours": age_hours,
+        "stale": stale,
+        "stale_after_hours": crate::weather::layer::STALE_AFTER_HOURS,
         "from": range.map(|r| fmt(r.0)),
         "to": range.map(|r| fmt(r.1)),
         "cruising_region": cruising_region,
+        "cruising_region_days": cruising_region_days,
+        "region_day_options": flows::weather::REGION_DAYS,
         // What colours the sea (one field: "none", "wind" or "waves"), and what is drawn over it.
         "fill": w.fill.name(), "barbs": w.barbs, "pressure": w.pressure, "wave_arrows": w.wave_arrows,
         // Why the wave colours and arrows cannot show: the forecast loaded has none. A weather route
@@ -190,6 +199,14 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                 flows::weather::sync_cruising_region(&app).await;
             });
             json!({})
+        }
+        "weather_region_days_set" => {
+            let d = i(args, "days") as u32;
+            let days = if flows::weather::REGION_DAYS.contains(&d) { d } else { d.clamp(7, 14) };
+            app.settings.borrow_mut().cruising_region_days = days;
+            app.apply_settings();
+            app.refresh();
+            json!({ "days": days })
         }
         "weather_download" => match choices_of(app, args).request() {
             Some(req) => {

@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import io.github.isomar.Chip
 import io.github.isomar.DeparturesInfo
 import io.github.isomar.Detail
+import io.github.isomar.HistoryRow
 import io.github.isomar.Model
 import io.github.isomar.StatsTable
 import io.github.isomar.TaskSheet
@@ -422,7 +423,16 @@ private fun RoutingDetail(id: Long, window: Boolean) {
         BoxedList {
             Model.weather.models.forEachIndexed { i, m ->
                 if (i > 0) ListDivider()
-                SwitchRow(m.label, m.id in forecasts, subtitle = if (m.loaded) m.detail else "None loaded: downloaded first. ${m.about}") { on -> if (on) forecasts.add(m.id) else forecasts.remove(m.id) }
+                SwitchRow(
+                    m.label,
+                    m.id in forecasts,
+                    subtitle = if (m.loaded) {
+                        val age = m.ageHours?.let { h -> if (m.stale) "Stale · ${h}h old. " else "${h}h old. " } ?: ""
+                        "$age${m.detail}"
+                    } else {
+                        "None loaded: downloaded first. ${m.about}"
+                    },
+                ) { on -> if (on) forecasts.add(m.id) else forecasts.remove(m.id) }
             }
         }
         BoxedList {
@@ -523,10 +533,6 @@ private fun RoutingDetail(id: Long, window: Boolean) {
 
 @kotlinx.serialization.Serializable private data class PolarEntry(val id: String = "", val name: String = "")
 @kotlinx.serialization.Serializable private data class PolarList(val active: String = "", val polars: List<PolarEntry> = emptyList())
-@kotlinx.serialization.Serializable private data class HistoryRow(
-    val id: Long = 0, val created: String = "", val kind: String = "", val depart: String = "",
-    val models: String = "", val polar: String = "", val summary: String = "", val arrives: Boolean = true,
-)
 
 /** Which polar of the library the route sails with: the one in use, which the performance log learns into too. */
 @Composable

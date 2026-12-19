@@ -180,7 +180,8 @@ pub fn use_alternative(app: &Rc<AppState>, source: &Route, depart: chrono::DateT
             if let Some(c) = &check {
                 plan.checks = check_route(app, &r.points.iter().map(|p| p.pos).collect::<Vec<_>>(), depart, c);
             }
-            if let Err(e) = app.session.borrow_mut().save_plan(r.id, &plan) {
+            let source_id = (source.id > 0 && app.session.borrow().routes.iter().any(|sr| sr.id == source.id)).then_some(source.id);
+            if let Err(e) = app.session.borrow_mut().save_plan_for(r.id, source_id, &plan) {
                 app.toast(&gettext_f("The route is saved, but not its statistics and forecast: {e}", &[("e", &e.to_string())]));
             }
             let mut msg = passage_text(&r.name, alt, depart);
@@ -266,7 +267,7 @@ fn load_cached_source(app: &Rc<AppState>, source: Source) {
         return;
     }
     let cache = crate::core::weather::cache::Cache::new(&crate::core::datadir::cache_dir());
-    let (store, n) = cache.load_source(source, Utc::now(), chrono::Duration::hours(72));
+    let (store, n) = cache.load_source(source, Utc::now(), chrono::Duration::days(14));
     if n > 0 && !store.is_empty() {
         isomar_core::log!("route: loaded {n} cached files for {}", source.label());
         app.weather.borrow_mut().store_of_mut(source).merge(store);
