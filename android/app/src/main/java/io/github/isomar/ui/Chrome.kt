@@ -318,6 +318,7 @@ fun RouterSheet(card: RouterCard) {
         }
         Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(onClick = { Model.call<StatsTable>("router_stats")?.let { Model.sheet = TaskSheet.Stats(it) } }, enabled = card.alternatives.isNotEmpty()) { Text("Statistics") }
+            OutlinedButton(onClick = { Model.call<MeteogramData>("router_meteogram")?.let { Model.sheet = TaskSheet.Graphs(it) } }, enabled = card.alternatives.isNotEmpty()) { Text("Graphs") }
             FilledTonalButton(onClick = {
                 val sel = card.alternatives.firstOrNull { it.selected } ?: card.alternatives.firstOrNull()
                 if (sel != null) Model.pickFile("router-gpx:${sel.index}")

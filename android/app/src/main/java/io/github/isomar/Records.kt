@@ -210,3 +210,19 @@ import kotlinx.serialization.Serializable
     val forecastCheck: List<PerfLine> = emptyList(), val waves: List<PerfLine> = emptyList(), val passages: List<PerfLine> = emptyList(),
     val routingPct: Double? = null, val canUndoPolar: Boolean = false, val polar: String = "", val error: String? = null,
 )
+
+@Serializable data class MeteoPoint(
+    val x: Double = 0.0, val ts: Long = 0L, val tws: Double = 0.0, val twd: Double = 0.0,
+    val gust: Double? = null, val wave: Double? = null, val sog: Double = 0.0, val twa: Double = 0.0,
+    val motoring: Boolean = false, val anchored: Boolean = false,
+)
+@Serializable data class MeteoBand(val from: Double = 0.0, val to: Double = 0.0, val label: String = "")
+@Serializable data class MeteoDay(val x: Double = 0.0, val label: String = "")
+@Serializable data class MeteoModel(val label: String = "", val colour: String = "", val points: List<List<Double>> = emptyList())
+@Serializable data class MeteogramData(
+    val title: String = "Passage graphs", val startTs: Long = 0L, val endTs: Long = 0L, val cursorX: Double = 0.0,
+    val windLimitKn: Double = 20.0, val waveLimitM: Double = 2.5, val maxTws: Double = 25.0, val maxWave: Double = 3.0,
+    val maxSog: Double = 8.0, val hasWaves: Boolean = false, val points: List<MeteoPoint> = emptyList(),
+    val nights: List<MeteoBand> = emptyList(), val stops: List<MeteoBand> = emptyList(), val days: List<MeteoDay> = emptyList(),
+    val models: List<MeteoModel> = emptyList(),
+)

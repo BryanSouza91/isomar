@@ -42,7 +42,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import io.github.isomar.MeteogramData
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -80,6 +91,7 @@ fun TaskSheets() {
             is TaskSheet.GetWeather -> GetWeatherSheet(s.area)
             is TaskSheet.AutoRoute -> AutoRouteSheet(s.id)
             is TaskSheet.Stats -> StatsSheet(s.table)
+            is TaskSheet.Graphs -> MeteogramSheet(s.data)
             is TaskSheet.Tides -> TidesSheet(s.lat, s.lon)
             TaskSheet.PlanningOnly -> PlanningOnlySheet()
             TaskSheet.Settings -> SettingsSheet()
@@ -216,6 +228,138 @@ private fun AutoRouteSheet(id: Long) {
 }
 
 // Statistics
+
+@Composable
+private fun MeteogramSheet(m: MeteogramData) {
+    val span = (m.endTs - m.startTs).coerceAtLeast(1L).toDouble()
+    val liveCursor = Model.timeline?.let { ((it.t - m.startTs) / span).coerceIn(0.0, 1.0) } ?: m.cursorX
+    val scrub: (Float, Float) -> Unit = { x, w ->
+        val frac = (x / w.coerceAtLeast(1f)).coerceIn(0f, 1f).toDouble()
+        val ts = m.startTs + (frac * span).toLong()
+        Model.send("timeline_set", Model.args("t" to ts))
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(m.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Text("Tap or drag the graph to move the boat on the chart.", fontSize = 12.sp, color = c(Tok.textMuted))
+        val nightCol = c(Tok.costNightBand)
+        val borderCol = c(Tok.border)
+        val stopCol = Color(0x2833A68C)
+        val cursorCol = Color(0xFFF2CC40)
+        val windCol = Color(0xFF3894EB)
+        val gustCol = Color(0xFFD9594C)
+        val waveCol = Color(0xFF26ADCC)
+        val sailCol = Color(0xFF38B86B)
+        val motorCol = Color(0xFFEB942E)
+        val limitCol = Color(0xFFE67340)
+        val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(340.dp)
+                .pointerInput(m) {
+                    detectTapGestures { offset -> scrub(offset.x, size.width.toFloat()) }
+                }
+                .pointerInput(m) {
+                    detectHorizontalDragGestures { change, _ ->
+                        change.consume()
+                        scrub(change.position.x, size.width.toFloat())
+                    }
+                },
+        ) {
+            val gap = 16.dp.toPx()
+            val ph = (size.height - gap * 3f) / 4f
+            val pw = size.width
+            fun panelTop(idx: Int) = idx * (ph + gap)
+
+            for (i in 0..3) {
+                val y0 = panelTop(i)
+                for (n in m.nights) drawRect(nightCol, Offset((n.from * pw).toFloat(), y0), Size(((n.to - n.from) * pw).toFloat(), ph))
+                for (s in m.stops) drawRect(stopCol, Offset((s.from * pw).toFloat(), y0), Size(((s.to - s.from) * pw).toFloat(), ph))
+                drawRect(borderCol, Offset(0f, y0), Size(pw, ph), style = Stroke(1f))
+            }
+
+            // 1. Wind & gusts
+            val y0 = panelTop(0)
+            if (m.windLimitKn > 0 && m.windLimitKn < m.maxTws) {
+                val ly = y0 + ph * (1f - (m.windLimitKn / m.maxTws).toFloat())
+                drawLine(limitCol, Offset(0f, ly), Offset(pw, ly), 1.5f, pathEffect = dash)
+            }
+            if (m.points.size >= 2) {
+                val path = Path()
+                m.points.forEachIndexed { idx, p ->
+                    val px = (p.x * pw).toFloat()
+                    val py = y0 + ph * (1f - (p.tws / m.maxTws).toFloat().coerceIn(0f, 1f))
+                    if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                drawPath(path, windCol, style = Stroke(3f))
+                val gPath = Path()
+                var started = false
+                for (p in m.points) {
+                    val g = p.gust ?: continue
+                    val px = (p.x * pw).toFloat()
+                    val py = y0 + ph * (1f - (g / m.maxTws).toFloat().coerceIn(0f, 1f))
+                    if (!started) { gPath.moveTo(px, py); started = true } else gPath.lineTo(px, py)
+                }
+                if (started) drawPath(gPath, gustCol, style = Stroke(2f, pathEffect = dash))
+            }
+
+            // 2. Waves
+            val y1 = panelTop(1)
+            if (m.hasWaves) {
+                if (m.waveLimitM > 0 && m.waveLimitM < m.maxWave) {
+                    val ly = y1 + ph * (1f - (m.waveLimitM / m.maxWave).toFloat())
+                    drawLine(limitCol, Offset(0f, ly), Offset(pw, ly), 1.5f, pathEffect = dash)
+                }
+                val wPath = Path()
+                var started = false
+                for (p in m.points) {
+                    val w = p.wave ?: continue
+                    val px = (p.x * pw).toFloat()
+                    val py = y1 + ph * (1f - (w / m.maxWave).toFloat().coerceIn(0f, 1f))
+                    if (!started) { wPath.moveTo(px, py); started = true } else wPath.lineTo(px, py)
+                }
+                if (started) drawPath(wPath, waveCol, style = Stroke(2.5f))
+            }
+
+            // 3. SOG (sail vs motor)
+            val y2 = panelTop(2)
+            for (i in 1 until m.points.size) {
+                val a = m.points[i - 1]; val b = m.points[i]
+                val col = when { b.anchored -> Color(0xFF33A68C); b.motoring -> motorCol; else -> sailCol }
+                drawLine(
+                    col,
+                    Offset((a.x * pw).toFloat(), y2 + ph * (1f - (a.sog / m.maxSog).toFloat().coerceIn(0f, 1f))),
+                    Offset((b.x * pw).toFloat(), y2 + ph * (1f - (b.sog / m.maxSog).toFloat().coerceIn(0f, 1f))),
+                    3f,
+                )
+            }
+
+            // 4. TWA
+            val y3 = panelTop(3)
+            for (i in 1 until m.points.size) {
+                val a = m.points[i - 1]; val b = m.points[i]
+                if (b.anchored) continue
+                val col = when { b.twa < 55.0 -> gustCol; b.twa < 150.0 -> sailCol; else -> windCol }
+                drawLine(
+                    col,
+                    Offset((a.x * pw).toFloat(), y3 + ph * (1f - (a.twa / 180.0).toFloat().coerceIn(0f, 1f))),
+                    Offset((b.x * pw).toFloat(), y3 + ph * (1f - (b.twa / 180.0).toFloat().coerceIn(0f, 1f))),
+                    3f,
+                )
+            }
+
+            // Playback cursor across all 4 panels
+            val cx = (liveCursor * pw).toFloat()
+            drawLine(cursorCol, Offset(cx, 0f), Offset(cx, size.height), 2.5f)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Wind (0–${m.maxTws.toInt()} kn)", fontSize = 11.sp, color = c(Tok.textMuted))
+            Text("Waves (0–${m.maxWave} m)", fontSize = 11.sp, color = c(Tok.textMuted))
+            Text("SOG (0–${m.maxSog.toInt()} kn)", fontSize = 11.sp, color = c(Tok.textMuted))
+            Text("TWA (0–180°)", fontSize = 11.sp, color = c(Tok.textMuted))
+        }
+    }
+}
 
 @Composable
 private fun StatsSheet(t: StatsTable) {

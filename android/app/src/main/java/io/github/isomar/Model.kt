@@ -37,6 +37,7 @@ sealed interface TaskSheet {
     data class GetWeather(val area: WeatherArea) : TaskSheet
     data class AutoRoute(val id: Long) : TaskSheet
     data class Stats(val table: StatsTable) : TaskSheet
+    data class Graphs(val data: MeteogramData) : TaskSheet
     data class Tides(val lat: Double, val lon: Double) : TaskSheet
     data object PlanningOnly : TaskSheet
     data object Settings : TaskSheet

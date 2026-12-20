@@ -14,6 +14,7 @@ pub mod float;
 pub mod form;
 pub mod gpx;
 pub mod header;
+pub mod meteogram;
 pub mod overlays;
 pub mod pages;
 pub mod polar;

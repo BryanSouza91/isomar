@@ -111,6 +111,10 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             Some((heads, sections)) => json!({ "heads": heads, "sections": sections }),
             None => Value::Null,
         },
+        "router_meteogram" => match vm::meteogram::meteogram(app) {
+            Some(m) => serde_json::to_value(m).unwrap_or(Value::Null),
+            None => Value::Null,
+        },
         "route_history" => serde_json::to_value(vm::router::history_list(app, i(args, "id"))).unwrap_or(Value::Null),
         "route_history_open" => json!({ "ok": crate::router::open_history(app, i(args, "run_id")) }),
         "route_history_compare" => {

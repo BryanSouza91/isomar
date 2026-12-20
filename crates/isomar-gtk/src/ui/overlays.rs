@@ -558,6 +558,7 @@ impl TimelineBar {
     }
 
     pub fn refresh(&self, app: &AppState) {
+        super::meteogram::refresh_if_open(app);
         self.update(isomar_app::vm::timeline::timeline(app).as_ref());
     }
 
@@ -716,6 +717,16 @@ impl RouterCard {
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let stats = gtk::Button::with_label(&gettext("Statistics"));
         stats.set_sensitive(!c.alternatives.is_empty());
+        let graphs = gtk::Button::with_label(&gettext("Graphs"));
+        graphs.set_sensitive(!c.alternatives.is_empty());
+        {
+            let a = Rc::downgrade(&app);
+            graphs.connect_clicked(move |_| {
+                if let Some(a) = a.upgrade() {
+                    super::meteogram::toggle(&a);
+                }
+            });
+        }
         let discard = gtk::Button::with_label(&if c.replay { gettext("Close") } else { gettext("Discard") });
         discard.set_hexpand(true);
         discard.set_halign(gtk::Align::End);
@@ -751,6 +762,7 @@ impl RouterCard {
             }
         });
         buttons.append(&stats);
+        buttons.append(&graphs);
         buttons.append(&export_gpx);
         buttons.append(&discard);
         if !c.replay {
