@@ -13,7 +13,7 @@ android {
     namespace = "io.github.isomar"
     compileSdk = 37
     // The NDK the Rust library and its C libraries are built with (scripts/android-build.sh).
-    ndkVersion = "30.0.16248370"
+    ndkVersion = providers.environmentVariable("ANDROID_NDK_HOME").orNull?.let { java.io.File(it).name } ?: "27.2.12479018"
 
     defaultConfig {
         applicationId = "eu.sixpx.isomar"
