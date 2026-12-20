@@ -131,6 +131,10 @@ fn explain_hold(min_wait_h: f64, extra_h: f64, base: Option<(&Measures, &Stats)>
     if nt > 0.5 {
         diffs.push((nt * w.night.max(0.3), format!("cuts night sailing by {nt:.0}h")));
     }
+    let de = bm.dark_endpoints.saturating_sub(cm.dark_endpoints);
+    if de > 0 {
+        diffs.push((de as f64 * 4.0 * w.daylight_endpoints.max(0.5), "avoids night departure/arrival".into()));
+    }
     let tm = bm.hours - cm.hours;
     if tm > 0.5 {
         diffs.push((tm * w.time.max(0.3), format!("saves {tm:.0}h at sea")));

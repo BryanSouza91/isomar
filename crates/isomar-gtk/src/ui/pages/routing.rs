@@ -160,6 +160,7 @@ struct WeightRows {
     waves: gtk::Scale,
     wave_m: adw::SpinRow,
     night: gtk::Scale,
+    daylight_endpoints: gtk::Scale,
     manoeuvres: gtk::Scale,
     waiting: gtk::Scale,
     holding: gtk::Scale,
@@ -167,12 +168,12 @@ struct WeightRows {
 }
 
 impl WeightRows {
-    fn scales(&self) -> [&gtk::Scale; 11] {
-        [&self.time, &self.upwind, &self.engine, &self.strong_wind, &self.gusts, &self.waves, &self.night, &self.manoeuvres, &self.waiting, &self.holding, &self.wind_against_tide]
+    fn scales(&self) -> [&gtk::Scale; 12] {
+        [&self.time, &self.upwind, &self.engine, &self.strong_wind, &self.gusts, &self.waves, &self.night, &self.daylight_endpoints, &self.manoeuvres, &self.waiting, &self.holding, &self.wind_against_tide]
     }
 
     fn set(&self, w: &Weights) {
-        for (s, v) in self.scales().into_iter().zip([w.time, w.upwind, w.engine, w.strong_wind, w.gusts, w.waves, w.night, w.manoeuvres, w.waiting, w.holding, w.wind_against_tide]) {
+        for (s, v) in self.scales().into_iter().zip([w.time, w.upwind, w.engine, w.strong_wind, w.gusts, w.waves, w.night, w.daylight_endpoints, w.manoeuvres, w.waiting, w.holding, w.wind_against_tide]) {
             s.set_value(v);
         }
         self.strong_wind_kn.set_value(w.strong_wind_kn);
@@ -192,6 +193,7 @@ impl WeightRows {
             waves: self.waves.value(),
             wave_m: self.wave_m.value(),
             night: self.night.value(),
+            daylight_endpoints: self.daylight_endpoints.value(),
             manoeuvres: self.manoeuvres.value(),
             waiting: self.waiting.value(),
             holding: self.holding.value(),
@@ -237,6 +239,7 @@ fn weight_rows(rows: &Rows, initial: &Weights) -> (adw::PreferencesGroup, Rc<Wei
         waves: slider(rows, &gettext("Rough sea"), &gettext("Hours with waves at or above the height below")),
         wave_m: rows.number(&gettext("Rough from"), &gettext("m of waves"), (0.5, 8.0, 0.5), 1, initial.wave_m),
         night: slider(rows, &gettext("Night"), &gettext("Hours in the dark")),
+        daylight_endpoints: slider(rows, &gettext("Daylight start & arrival"), &gettext("Avoids departing or arriving in the dark (including anchorages)")),
         manoeuvres: slider(rows, &gettext("Tacks and gybes"), &gettext("Each counts as half an hour at the first mark")),
         waiting: slider(rows, &gettext("Leaving soon"), &gettext("Hours waiting for the departure; later forecasts are less sure")),
         holding: slider(rows, &gettext("Waiting for the stream"), &gettext("Hours stemming a foul stream off a headland until it turns")),

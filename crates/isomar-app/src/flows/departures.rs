@@ -90,6 +90,10 @@ pub fn term_chip(t: Term, amount: f64, w: &Weights) -> Chip {
             Chip::new(Icon::Waves, gettext_f("{h} ≥ {m} m", &a), gettext_f("{h} in waves of {m} m or more", &a))
         }
         Term::Night => Chip::new(Icon::Night, h.clone(), gettext_f("{h} in the dark", &hv)),
+        Term::DarkEndpoints => {
+            let n = format!("{amount:.0}");
+            Chip::new(Icon::Night, gettext_f("{n} dark", &[("n", &n)]), gettext_f("{n} dark departure or arrival", &[("n", &n)]))
+        }
         Term::Manoeuvres => {
             let n = format!("{amount:.0}");
             Chip::new(Icon::Tack, n.clone(), gettext_f("{n} tacks and gybes", &[("n", &n)]))

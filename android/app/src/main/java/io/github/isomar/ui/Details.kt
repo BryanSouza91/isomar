@@ -518,7 +518,7 @@ private fun RoutingDetail(id: Long, window: Boolean) {
             }
             TextButton(onClick = { adjust = !adjust }, modifier = Modifier.padding(horizontal = 8.dp)) { Text(if (adjust) "Hide the weights" else "Adjust") }
             if (adjust) {
-                for ((key, label) in listOf("time" to "Time at sea", "upwind" to "Upwind", "engine" to "Engine", "strong_wind" to "Strong wind", "gusts" to "Gusts", "waves" to "Rough sea", "night" to "Night", "manoeuvres" to "Tacks and gybes", "waiting" to "Leaving soon", "holding" to "Waiting for the stream", "wind_against_tide" to "Wind against tide")) {
+                for ((key, label) in listOf("time" to "Time at sea", "upwind" to "Upwind", "engine" to "Engine", "strong_wind" to "Strong wind", "gusts" to "Gusts", "waves" to "Rough sea", "night" to "Night", "daylight_endpoints" to "Daylight start & arrival", "manoeuvres" to "Tacks and gybes", "waiting" to "Leaving soon", "holding" to "Waiting for the stream", "wind_against_tide" to "Wind against tide")) {
                     Column(Modifier.padding(horizontal = 20.dp)) {
                         Text(label, fontSize = 14.sp)
                         Slider(value = (weights[key] ?: 0.0).toFloat(), onValueChange = { weights[key] = (Math.round(it * 4) / 4.0) }, valueRange = 0f..maxWeight.toFloat())

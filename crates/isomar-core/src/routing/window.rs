@@ -32,6 +32,9 @@ pub const MAX_WEIGHT: f64 = 4.0;
 /// Hours a tack or gybe costs at a weight of 1.
 pub(crate) const HOURS_PER_MANOEUVRE: f64 = 0.5;
 
+/// Hours each dark departure or arrival costs at a weight of 1.
+pub(crate) const HOURS_PER_DARK_ENDPOINT: f64 = 4.0;
+
 /// A passage the forecast ends before is costed only if it made at least
 /// this share of the way good: from less, the estimate says little.
 pub const MIN_SHARE_MADE: f64 = 0.05;
@@ -57,6 +60,8 @@ pub struct Weights {
     pub wave_m: f64,
     /// Per hour in the dark.
     pub night: f64,
+    /// Per departure or arrival in the dark (including anchorage stopovers), in 4-hour units.
+    pub daylight_endpoints: f64,
     /// Per tack or gybe, in half hours.
     pub manoeuvres: f64,
     /// Per hour between the first departure tried and this one.
@@ -76,7 +81,7 @@ impl Default for Weights {
 impl Weights {
     /// Only the time at sea counts.
     pub fn fastest() -> Weights {
-        Weights { time: 1.0, upwind: 0.0, engine: 0.0, strong_wind: 0.0, gusts: 0.0, waves: 0.0, night: 0.0, manoeuvres: 0.0, waiting: 0.0, holding: 0.0, wind_against_tide: 0.0, ..Weights::comfortable() }
+        Weights { time: 1.0, upwind: 0.0, engine: 0.0, strong_wind: 0.0, gusts: 0.0, waves: 0.0, night: 0.0, daylight_endpoints: 0.0, manoeuvres: 0.0, waiting: 0.0, holding: 0.0, wind_against_tide: 0.0, ..Weights::comfortable() }
     }
 
     /// Off the wind, in moderate wind and sea, by day where it can be.
@@ -92,6 +97,7 @@ impl Weights {
             waves: 1.5,
             wave_m: 2.5,
             night: 0.5,
+            daylight_endpoints: 1.0,
             manoeuvres: 0.5,
             waiting: 0.0,
             holding: 0.5,
@@ -101,7 +107,7 @@ impl Weights {
 
     /// Under sail as much as possible.
     pub fn sailing() -> Weights {
-        Weights { upwind: 0.5, engine: 3.0, strong_wind: 1.0, strong_wind_kn: 25.0, gusts: 0.5, waves: 0.5, night: 0.0, manoeuvres: 0.0, ..Weights::comfortable() }
+        Weights { upwind: 0.5, engine: 3.0, strong_wind: 1.0, strong_wind_kn: 25.0, gusts: 0.5, waves: 0.5, night: 0.0, daylight_endpoints: 0.0, manoeuvres: 0.0, ..Weights::comfortable() }
     }
 }
 
@@ -118,6 +124,7 @@ pub struct Measures {
     pub wave_hours: Option<f64>,
     pub max_wave_m: Option<f64>,
     pub night_hours: f64,
+    pub dark_endpoints: u32,
     pub manoeuvres: u32,
     pub waiting_hours: f64,
     pub hold_hours: f64,
@@ -138,10 +145,31 @@ pub fn measure(path: &[Node], stats: &Stats, env: &dyn Environment, w: &Weights,
         wind_against_tide_hours: stats.wind_against_tide_hours,
         ..Measures::default()
     };
+    let is_dark = |n: &Node| super::stats::sun_elevation_deg(&n.pos, n.time) < -6.0;
+    if let Some(first) = path.first()
+        && is_dark(first)
+    {
+        m.dark_endpoints += 1;
+    }
+    if path.len() >= 2
+        && let Some(last) = path.last()
+        && is_dark(last)
+    {
+        m.dark_endpoints += 1;
+    }
     for leg in path.windows(2) {
         let (a, b) = (&leg[0], &leg[1]);
         let h = hours(b.time - a.time);
-        if h <= 0.0 || super::multileg::is_anchored_leg(a, b) {
+        if h <= 0.0 {
+            continue;
+        }
+        if super::multileg::is_anchored_leg(a, b) {
+            if is_dark(a) {
+                m.dark_endpoints += 1;
+            }
+            if is_dark(b) {
+                m.dark_endpoints += 1;
+            }
             continue;
         }
         if b.tws_kn >= w.strong_wind_kn {
@@ -175,6 +203,7 @@ pub enum Term {
     Gusts,
     Waves,
     Night,
+    DarkEndpoints,
     Manoeuvres,
     Waiting,
     Holding,
@@ -183,8 +212,9 @@ pub enum Term {
 
 /// Each part of the cost: how much of it there is (hours, or a count for
 /// manoeuvres) and what it costs, in hours.
-pub fn terms(m: &Measures, w: &Weights) -> [(Term, f64, f64); 11] {
+pub fn terms(m: &Measures, w: &Weights) -> [(Term, f64, f64); 12] {
     let n = m.manoeuvres as f64;
+    let de = m.dark_endpoints as f64;
     let gusts = m.gust_hours.unwrap_or(0.0);
     let waves = m.wave_hours.unwrap_or(0.0);
     [
@@ -195,6 +225,7 @@ pub fn terms(m: &Measures, w: &Weights) -> [(Term, f64, f64); 11] {
         (Term::Gusts, gusts, w.gusts * gusts),
         (Term::Waves, waves, w.waves * waves),
         (Term::Night, m.night_hours, w.night * m.night_hours),
+        (Term::DarkEndpoints, de, w.daylight_endpoints * HOURS_PER_DARK_ENDPOINT * de),
         (Term::Manoeuvres, n, w.manoeuvres * HOURS_PER_MANOEUVRE * n),
         (Term::Waiting, m.waiting_hours, w.waiting * m.waiting_hours),
         (Term::Holding, m.hold_hours, w.holding * m.hold_hours),
