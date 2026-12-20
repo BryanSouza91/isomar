@@ -46,12 +46,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import io.github.isomar.MeteogramData
 import androidx.compose.ui.geometry.Offset
@@ -232,7 +229,7 @@ private fun AutoRouteSheet(id: Long) {
 @Composable
 private fun MeteogramSheet(m: MeteogramData) {
     val span = (m.endTs - m.startTs).coerceAtLeast(1L).toDouble()
-    val liveCursor = Model.timeline?.let { ((it.t - m.startTs) / span).coerceIn(0.0, 1.0) } ?: m.cursorX
+    val liveCursor = Model.timeline?.let { ((it.now - m.startTs) / span).coerceIn(0.0, 1.0) } ?: m.cursorX
     val scrub: (Float, Float) -> Unit = { x, w ->
         val frac = (x / w.coerceAtLeast(1f)).coerceIn(0f, 1f).toDouble()
         val ts = m.startTs + (frac * span).toLong()

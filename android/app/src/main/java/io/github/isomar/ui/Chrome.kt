@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.isomar.AltRow
 import io.github.isomar.Hint
+import io.github.isomar.MeteogramData
 import io.github.isomar.Model
 import io.github.isomar.NavCard
 import io.github.isomar.RouterCard
