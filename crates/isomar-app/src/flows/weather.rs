@@ -288,8 +288,28 @@ pub async fn sync_cruising_region(app: &Rc<AppState>) {
             synced += 1;
         }
     }
-    if synced > 0 {
-        app.toast(&gettext_f("Cruising region synced ({n} model(s))", &[("n", &synced.to_string())]));
+    // Pre-cache up to 64 global bathymetry tiles inside the cruising region so offline routing has depth data.
+    let depth_bounds = crate::core::vector::Bounds { min_lon: area.west, min_lat: area.south, max_lon: area.east, max_lat: area.north };
+    let missing_depth: Vec<_> = crate::core::chart::gebco::tiles_for(&depth_bounds, 64)
+        .into_iter()
+        .filter(|k| !crate::emodnet::tile_cached(k))
+        .collect();
+    let depth_cached = if !missing_depth.is_empty() && !crate::debug::offline() {
+        bg(move || {
+            let mut ok = 0usize;
+            for k in &missing_depth {
+                if matches!(crate::emodnet::load_tile(k, true), Ok(Some(_))) {
+                    ok += 1;
+                }
+            }
+            ok
+        })
+        .await
+    } else {
+        0
+    };
+    if synced > 0 || depth_cached > 0 {
+        app.toast(&gettext_f("Cruising region synced ({n} model(s), {d} depth tiles)", &[("n", &synced.to_string()), ("d", &depth_cached.to_string())]));
     }
 }
 

@@ -2,7 +2,8 @@
 //! water shallower than the safety depth, and saves the result as a new route.
 
 use crate::app::{AppState, Selection};
-use crate::core::chart::emodnet::{self, TileKey};
+use crate::core::chart::emodnet::TileKey;
+use crate::core::chart::gebco;
 use crate::core::chart::vtile::TileError;
 use crate::core::geo::LatLon;
 use crate::core::nav::model::{Route, RoutePoint};
@@ -76,17 +77,16 @@ pub async fn compute(app: &Rc<AppState>, source: Route, settings: AutoSettings, 
     let stops: Vec<LatLon> = source.points.iter().map(|p| p.pos).collect();
     let b = data_bounds(&stops, &settings);
 
-    // Depth: what the chart already holds, then the EMODnet tiles it does not. Asked about before
-    // anything is fetched.
-    let dir = crate::emodnet::dir();
+    // Depth: what the chart already holds, then the EMODnet/GEBCO tiles it does not. Asked about
+    // before anything is fetched.
     let wanted: Vec<TileKey> = {
         let depth = app.depth.borrow();
-        emodnet::tiles_for(&b, 1000).into_iter().filter(|k| !depth.as_ref().is_some_and(|d| d.has_tile(k))).collect()
+        gebco::tiles_for(&b, 1000).into_iter().filter(|k| !depth.as_ref().is_some_and(|d| d.has_tile(k))).collect()
     };
-    let missing = wanted.iter().filter(|k| !k.file(&dir).exists()).count();
+    let missing = wanted.iter().filter(|k| !crate::emodnet::tile_cached(k)).count();
     let download = download && missing > 0;
     if download && missing > ASK_ABOVE_TILES {
-        let body = gettext_f("{n} depth tiles are missing for this route, roughly {mb} MB.", &[("n", &missing.to_string()), ("mb", &format!("{:.0}", missing as f64 * 0.45))]);
+        let body = gettext_f("{n} depth tiles are missing for this route, roughly {mb} MB.", &[("n", &missing.to_string()), ("mb", &format!("{:.0}", missing as f64 * 0.2))]);
         let Some(shell) = app.shell() else { return };
         if !shell.confirm(&gettext("Download depth data?"), &body, &gettext("Download"), false).await {
             return;
@@ -158,9 +158,8 @@ async fn search(app: &Rc<AppState>, job: &JobHandle, stops: Vec<LatLon>, b: Boun
         let cancel = cancel.clone();
         crate::jobs::on_drop(move || cancel.store(true, Ordering::Relaxed))
     };
-    let dir = crate::emodnet::dir();
     bg(move || {
-        let loaded: Vec<Result<Option<_>, TileError>> = wanted.par_iter().map(|k| if cancel.load(Ordering::Relaxed) { Ok(None) } else { emodnet::load(&dir, k, download) }).collect();
+        let loaded: Vec<Result<Option<_>, TileError>> = wanted.par_iter().map(|k| if cancel.load(Ordering::Relaxed) { Ok(None) } else { crate::emodnet::load_tile(k, download) }).collect();
         let mut failed = 0;
         for l in loaded {
             match l {

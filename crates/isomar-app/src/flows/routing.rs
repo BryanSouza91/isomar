@@ -405,9 +405,11 @@ pub async fn passage_area(app: &Rc<AppState>, start: LatLon, dest: LatLon) -> (B
 /// strait its margin closes, like Messina at 0.01 degree), at most this many.
 const MAX_CUTS: usize = 6;
 
-/// The router's land mask for the passage, and how many land tiles could
-/// not be had.
-pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bounds, sea_nm: f64, path: &[LatLon]) -> (DetailedLand, usize) {
+/// The router's land and shallow-water mask for the passage, and how many land tiles could
+/// not be had. Loads existing depth grids plus cached (or downloadable when `!cached_only`)
+/// global GEBCO/EMODnet tiles and masks cells shallower than `Settings::safety_depth`.
+pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bounds, sea_nm: f64, path: &[LatLon], cached_only: bool) -> (DetailedLand, usize) {
+    use rayon::prelude::*;
     // The finest local coast, plus the downloaded land for what it does not
     // reach (a foreign shore inside a local store's bounding box). Both are
     // rasterised as a union, so overlapping them does no harm.
@@ -425,8 +427,32 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bo
         missing_tiles += missing;
         detail.push((db, polys));
     }
-    let mut land = bg(move || {
-        DetailedLand::new(RasterLand::from_polygons(b, res, &polygons, 1), detail.iter().map(|(db, polys)| RasterLand::from_polygons(*db, DETAIL_RES, polys, 1)).collect())
+    let safety_depth_m = f64::from(app.settings.borrow().safety_depth).max(0.0);
+    let (mut depth_grids, wanted_depth) = {
+        let depth = app.depth.borrow();
+        let grids = depth.as_ref().map(|d| d.grids_in(&b)).unwrap_or_default();
+        let wanted: Vec<_> = crate::core::chart::gebco::tiles_for(&b, 64)
+            .into_iter()
+            .filter(|k| !depth.as_ref().is_some_and(|d| d.has_tile(k)))
+            .collect();
+        (grids, wanted)
+    };
+    let download_depth = !cached_only && !crate::debug::offline();
+    let (mut land, depth_grids) = bg(move || {
+        let loaded: Vec<_> = wanted_depth
+            .par_iter()
+            .filter_map(|k| crate::emodnet::load_tile(k, download_depth).ok().flatten())
+            .collect();
+        for g in loaded {
+            depth_grids.push(Arc::new(g));
+        }
+        let mut base = RasterLand::from_polygons(b, res, &polygons, 1);
+        base.mask_shallows(&depth_grids, safety_depth_m);
+        let mut detail_masks: Vec<RasterLand> = detail.iter().map(|(db, polys)| RasterLand::from_polygons(*db, DETAIL_RES, polys, 1)).collect();
+        for d in &mut detail_masks {
+            d.mask_shallows(&depth_grids, safety_depth_m);
+        }
+        (DetailedLand::new(base, detail_masks), depth_grids)
     })
     .await;
     // Where the way by water is cut off in the mask, a fine mask opens it.
@@ -447,8 +473,11 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bo
         polys.extend(tile_land);
         missing_tiles += missing;
         isomar_core::log!("route: a fine mask where the way by water is cut, {cb:?}");
+        let dg = depth_grids.clone();
         land = bg(move || {
-            land.detail.push(RasterLand::from_polygons(cb, DETAIL_RES, &polys, 1));
+            let mut dm = RasterLand::from_polygons(cb, DETAIL_RES, &polys, 1);
+            dm.mask_shallows(&dg, safety_depth_m);
+            land.detail.push(dm);
             land
         })
         .await;
@@ -716,7 +745,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     req.boat.apply(&mut settings);
     settings.weights = Some(app.settings.borrow().weather_window.weights.clone());
     job.detail(&gettext("Preparing the land"));
-    let (land, missing_tiles) = prepare_land(app, start, dest, area, sea_nm, &path).await;
+    let (land, missing_tiles) = prepare_land(app, start, dest, area, sea_nm, &path, req.cached_only).await;
     let search = Search { source: models[0], start, dest, polar, settings, area, land: Arc::new(land) };
 
     let progress = Arc::new(Progress::default());
