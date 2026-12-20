@@ -150,6 +150,62 @@ fn cardinal(deg: f64) -> &'static str {
     DIRS[idx]
 }
 
+/// Per-leg itinerary with anchorage stopovers and night-arrival warnings.
+pub fn itinerary_section(alt: &Alternative, stopovers: &[crate::core::routing::multileg::StopoverReport], cols: usize) -> Option<Section> {
+    if alt.path.len() < 2 {
+        return None;
+    }
+    let last = alt.path.last()?;
+    let arrives_at_night = crate::core::routing::stats::sun_elevation_deg(&last.pos, last.time) < -6.0;
+    if stopovers.is_empty() && !arrives_at_night {
+        return None;
+    }
+    let span = |text: String| vec![text; cols.max(1)];
+    let mut rows = Vec::new();
+    let mut leg_idx = 1usize;
+    let mut stop_idx = 0usize;
+    let mut leg_start = 0usize;
+
+    let push_leg = |rows: &mut Vec<(String, Vec<String>)>, leg_num: usize, slice: &[crate::core::routing::isochrone::Node], to_name: &str| {
+        if slice.len() < 2 {
+            return;
+        }
+        let a = &slice[0];
+        let b = &slice[slice.len() - 1];
+        let dur_h = (b.time - a.time).num_seconds().max(0) as f64 / 3600.0;
+        let dist_nm: f64 = slice.windows(2).map(|w| w[0].pos.distance_nm(&w[1].pos)).sum();
+        let max_tws = slice.iter().skip(1).map(|n| n.tws_kn).fold(0.0, f64::max);
+        let night = crate::core::routing::stats::sun_elevation_deg(&b.pos, b.time) < -6.0;
+        let mut text = format!("{} → {} · {} · {dist_nm:.0} nm · max {max_tws:.0} kn", local(a.time), local(b.time), hours(dur_h));
+        if night {
+            text.push_str(" · ⚠ Night arrival");
+        }
+        let label = format!("Leg {leg_num} → {to_name}");
+        rows.push((label, span(text)));
+    };
+
+    for i in 1..alt.path.len() {
+        if crate::core::routing::multileg::is_anchored_leg(&alt.path[i - 1], &alt.path[i]) {
+            let stop = stopovers.get(stop_idx);
+            let stop_name = stop.map_or("Anchorage", |s| s.name.as_str());
+            push_leg(&mut rows, leg_idx, &alt.path[leg_start..i], stop_name);
+            leg_idx += 1;
+
+            let wait_h = (alt.path[i].time - alt.path[i - 1].time).num_seconds().max(0) as f64 / 3600.0;
+            let stop_text = match stop {
+                Some(s) => format!("{} at anchor · {}", hours(wait_h), s.reason),
+                None => format!("{} at anchor", hours(wait_h)),
+            };
+            rows.push((format!("Stop: {stop_name}"), span(stop_text)));
+            stop_idx += 1;
+            leg_start = i;
+        }
+    }
+    push_leg(&mut rows, leg_idx, &alt.path[leg_start..], "Destination");
+
+    Some(Section { title: gettext("Itinerary"), rows })
+}
+
 /// Anchorage stopovers with wait duration, why the router held, and peak conditions at anchor.
 pub fn stopover_section(reports: &[crate::core::routing::multileg::StopoverReport], cols: usize) -> Option<Section> {
     if reports.is_empty() {

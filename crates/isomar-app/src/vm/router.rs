@@ -294,6 +294,11 @@ pub fn stats(app: &AppState) -> Option<(Vec<String>, Vec<crate::vm::stats::Secti
     let alts: Vec<&crate::core::routing::alternatives::Alternative> = p.alts.iter().map(|c| &c.alt).collect();
     let heads: Vec<String> = p.alts.iter().enumerate().map(|(i, _)| (i + 1).to_string()).collect();
     let mut sections = crate::vm::stats::sections(&alts);
+    if let Some(alt) = p.alts.get(p.selected).or_else(|| p.alts.first()).map(|c| &c.alt)
+        && let Some(itin) = crate::vm::stats::itinerary_section(alt, &p.ex.stopovers, heads.len())
+    {
+        sections.push(itin);
+    }
     if let Some(stops) = crate::vm::stats::stopover_section(&p.ex.stopovers, heads.len()) {
         sections.push(stops);
     }

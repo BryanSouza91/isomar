@@ -216,6 +216,23 @@ impl Layer for RouterLayer {
                     ctx.overlay.request(LabelRequest::new(priority::SELECTED, text, Place::Around { x: hx, y: hy, r: 11.0 }, colour));
                 }
             }
+            // Anchorage stopovers: a double ring and the stop name with its wait duration.
+            if chosen {
+                for stop in ex.stopovers.iter().filter(|s| s.arrive <= p.t) {
+                    let (sx, sy) = ctx.vi.to_screen(&stop.pos);
+                    cr.new_path();
+                    cr.arc(sx, sy, 6.0, 0.0, std::f64::consts::TAU);
+                    stroke_haloed(cr, pal, colour, tokens::STROKE_ROUTE);
+                    cr.new_path();
+                    cr.arc(sx, sy, 10.0, 0.0, std::f64::consts::TAU);
+                    stroke_haloed(cr, pal, colour, 1.2);
+                    cr.new_path();
+                    ctx.overlay.reserve(sx, sy, 12.0);
+                    let total_h = stop.min_wait_hours + stop.extra_hold_hours;
+                    let text = format!("{} · {}", stop.name, crate::core::nav::calc::format_duration(chrono::Duration::seconds((total_h * 3600.0).round() as i64)));
+                    ctx.overlay.request(LabelRequest::new(priority::SELECTED, text, Place::Around { x: sx, y: sy, r: 12.0 }, colour));
+                }
+            }
             // A small hull at the clock, to the heading of the track.
             let (x, y) = ctx.vi.to_screen(&a.position_at(p.t));
             let heading = match track.as_slice() {
@@ -232,6 +249,9 @@ impl Layer for RouterLayer {
             ctx.overlay.reserve(x, y, 8.0);
             if p.t >= a.end {
                 ctx.overlay.request(LabelRequest::new(priority::SELECTED, (i + 1).to_string(), Place::Around { x, y, r: 9.0 }, colour).strong());
+            }
+            if chosen && a.path.len() >= 2 {
+                draw_boat_hud(ctx, &app, p, a, &ex.stopovers, x, y, 11.0);
             }
             // From where the forecast ends, a straight line the rest of the way, in the stale colour.
             if chosen && !a.arrives && p.t >= a.end {
@@ -277,10 +297,11 @@ impl Layer for RouterLayer {
 }
 
 /// The waits along a path (`Node::holding`): where, and from when until when, a run of holds at a time.
+/// Anchored stopover legs (`multileg::is_anchored_leg`) are excluded so they are not labelled as stream holds.
 pub fn holds(path: &[crate::core::routing::isochrone::Node]) -> Vec<(crate::core::geo::LatLon, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
     let mut out: Vec<(crate::core::geo::LatLon, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> = Vec::new();
     for (i, n) in path.iter().enumerate().skip(1) {
-        if !n.holding() {
+        if !n.holding() || crate::core::routing::multileg::is_anchored_leg(&path[i - 1], n) {
             continue;
         }
         match out.last_mut() {
@@ -289,5 +310,161 @@ pub fn holds(path: &[crate::core::routing::isochrone::Node]) -> Vec<(crate::core
         }
     }
     out
+}
+
+fn cardinal(deg: f64) -> &'static str {
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    DIRS[(((deg.rem_euclid(360.0) + 22.5) / 45.0).floor() as usize) % 8]
+}
+
+fn sample_segment_at(path: &[crate::core::routing::isochrone::Node], t: chrono::DateTime<chrono::Utc>) -> Option<(&crate::core::routing::isochrone::Node, &crate::core::routing::isochrone::Node)> {
+    if path.len() < 2 {
+        return None;
+    }
+    let idx = path.partition_point(|n| n.time <= t);
+    let i = idx.clamp(1, path.len() - 1);
+    Some((&path[i - 1], &path[i]))
+}
+
+/// Draws a compact, theme-aware live readout callout next to the playback boat marker.
+#[allow(clippy::too_many_arguments)]
+fn draw_boat_hud(
+    ctx: &DrawCtx,
+    app: &AppState,
+    p: &crate::router::RouterPreview,
+    alt: &crate::core::routing::alternatives::Alternative,
+    stopovers: &[crate::core::routing::multileg::StopoverReport],
+    bx: f64,
+    by: f64,
+    font_size: f64,
+) {
+    let Some((prev, next)) = sample_segment_at(&alt.path, p.t) else { return };
+    let pos = alt.position_at(p.t);
+    let time_str = p.t.with_timezone(&Local).format("%a %d %H:%M").to_string();
+    let is_night = crate::core::routing::stats::sun_elevation_deg(&pos, p.t) < -6.0;
+    let light = if is_night { "Night" } else { "Day" };
+    let anchored = crate::core::routing::multileg::is_anchored_leg(prev, next);
+
+    let line1 = if anchored {
+        let stop = stopovers.iter().find(|s| p.t >= s.arrive && p.t <= s.depart);
+        let elapsed_h = (p.t - prev.time).num_seconds().max(0) as f64 / 3600.0;
+        let total_h = (next.time - prev.time).num_seconds().max(1) as f64 / 3600.0;
+        match stop {
+            Some(s) => format!("{time_str} ({light}) · At anchor · {} ({elapsed_h:.0}/{total_h:.0}h)", s.name),
+            None => format!("{time_str} ({light}) · At anchor ({elapsed_h:.0}/{total_h:.0}h)"),
+        }
+    } else if next.motoring {
+        format!("{time_str} ({light}) · Motoring")
+    } else {
+        let twa = crate::core::routing::stats::signed_angle(next.twd, next.heading).abs();
+        let pos_name = match crate::core::routing::stats::PointOfSail::of(twa) {
+            crate::core::routing::stats::PointOfSail::CloseHauled => "Close-hauled",
+            crate::core::routing::stats::PointOfSail::CloseReach => "Close reach",
+            crate::core::routing::stats::PointOfSail::BeamReach => "Beam reach",
+            crate::core::routing::stats::PointOfSail::BroadReach => "Broad reach",
+            crate::core::routing::stats::PointOfSail::Run => "Running",
+        };
+        format!("{time_str} ({light}) · {pos_name} · TWA {twa:.0}°")
+    };
+
+    let (mut tws, mut twd) = (next.tws_kn, next.twd);
+    let mut gust: Option<f64> = None;
+    let mut wave: Option<f64> = None;
+    if let Some(st) = app.weather.borrow().store_of(p.model) {
+        use crate::core::routing::isochrone::{Environment, StoreEnv};
+        let env = StoreEnv(st);
+        if anchored
+            && let Some((w_kn, w_dir)) = env.wind(&pos, p.t)
+        {
+            tws = w_kn;
+            twd = w_dir;
+        }
+        gust = env.gust(&pos, p.t);
+        wave = env.wave_height(&pos, p.t);
+    }
+    let mut line2 = format!("TWS {tws:.0} kn {}", cardinal(twd));
+    if let Some(g) = gust {
+        line2.push_str(&format!(" · Gust {g:.0} kn"));
+    }
+    if let Some(hs) = wave {
+        line2.push_str(&format!(" · Wave {hs:.1} m"));
+    }
+
+    let line3 = if anchored {
+        let stop = stopovers.iter().find(|s| p.t >= s.arrive && p.t <= s.depart);
+        match stop {
+            Some(s) => {
+                let mut reason = s.reason.clone();
+                if reason.chars().count() > 48 {
+                    reason = format!("{}…", reason.chars().take(47).collect::<String>());
+                }
+                reason
+            }
+            None => format!("Peak {tws:.0} kn at anchor"),
+        }
+    } else {
+        let mut s = format!("SOG {:.1} kn · COG {:03.0}°", next.sog_kn, next.cog);
+        let (ce, cn) = next.current;
+        let cur_kn = ce.hypot(cn);
+        if cur_kn >= 0.1 {
+            s.push_str(&format!(" · Cur {cur_kn:.1} kn"));
+        }
+        if let Some(d) = app.depth.borrow().as_ref().and_then(|dl| dl.depth_at(pos.lon, pos.lat)) {
+            s.push_str(&format!(" · {d:.0} m"));
+        }
+        let rem = pos.distance_nm(&p.ex.dest);
+        s.push_str(&format!(" · {rem:.0} nm left"));
+        s
+    };
+
+    let text = format!("{line1}\n{line2}\n{line3}");
+    let cr = ctx.cr;
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut fd = pango::FontDescription::new();
+    fd.set_family("sans-serif");
+    fd.set_size(((font_size - 1.0).max(10.0) * pango::SCALE as f64) as i32);
+    layout.set_font_description(Some(&fd));
+    layout.set_text(&text);
+    let (tw, th) = layout.pixel_size();
+    let pad_x = 10.0;
+    let pad_y = 7.0;
+    let cw = tw as f64 + pad_x * 2.0;
+    let ch = th as f64 + pad_y * 2.0;
+
+    let mut cx = bx + 18.0;
+    if cx + cw > ctx.vi.w - 12.0 {
+        cx = (bx - 18.0 - cw).max(12.0);
+    }
+    let cy = (by - ch - 12.0).clamp(12.0, (ctx.vi.h - ch - 12.0).max(12.0));
+
+    let _ = cr.save();
+    // Thin leader line from the boat to the HUD card.
+    let lx = if cx > bx { cx } else { cx + cw };
+    let ly = (cy + ch * 0.5).clamp(cy, cy + ch);
+    cr.new_path();
+    cr.move_to(bx, by);
+    cr.line_to(lx, ly);
+    ctx.pal.set_alpha(cr, Token::Border, 0.75);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    // Rounded card background & border.
+    let r = 8.0;
+    cr.new_path();
+    cr.arc(cx + cw - r, cy + r, r, -PI / 2.0, 0.0);
+    cr.arc(cx + cw - r, cy + ch - r, r, 0.0, PI / 2.0);
+    cr.arc(cx + r, cy + ch - r, r, PI / 2.0, PI);
+    cr.arc(cx + r, cy + r, r, PI, 3.0 * PI / 2.0);
+    cr.close_path();
+    ctx.pal.set_alpha(cr, Token::CardBg, 0.90);
+    let _ = cr.fill_preserve();
+    ctx.pal.set_alpha(cr, Token::Border, 0.85);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    cr.move_to(cx + pad_x, cy + pad_y);
+    ctx.pal.set(cr, Token::Text);
+    pangocairo::functions::show_layout(cr, &layout);
+    let _ = cr.restore();
 }
 
