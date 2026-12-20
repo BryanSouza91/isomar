@@ -231,11 +231,17 @@ private fun RouteDetail(id: Long) {
                 for (idx in 1 until points.size - 1) {
                     val p = points[idx]
                     val waitH = p.num("wait_hours") ?: 0.0
+                    val holdH = p.num("max_hold_hours") ?: 0.0
                     if (idx > 1) ListDivider()
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(p.str("name"), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                            Text(if (waitH > 0.0) "Wait ${fmtG(waitH)}h" else "Pass through", fontSize = 12.sp, color = c(Tok.textMuted))
+                            val label = when {
+                                waitH <= 0.0 -> "Pass through"
+                                holdH > 0.0 -> "Wait ${fmtG(waitH)}h (+${fmtG(holdH)}h hold)"
+                                else -> "Wait ${fmtG(waitH)}h"
+                            }
+                            Text(label, fontSize = 12.sp, color = c(Tok.textMuted))
                         }
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             for ((label, hours) in listOf("Pass" to null, "12h" to 12.0, "24h" to 24.0, "36h" to 36.0, "48h" to 48.0, "72h" to 72.0)) {
@@ -243,11 +249,27 @@ private fun RouteDetail(id: Long) {
                                 FilterChip(
                                     selected = active,
                                     onClick = {
-                                        Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to hours))
+                                        Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to hours, "max_hold_hours" to if (hours != null && holdH > 0.0) holdH else null))
                                         stamp++
                                     },
                                     label = { Text(label, fontSize = 12.sp) },
                                 )
+                            }
+                        }
+                        if (waitH > 0.0) {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Hold:", fontSize = 11.sp, color = c(Tok.textMuted))
+                                for ((label, extra) in listOf("Fixed" to null, "+12h" to 12.0, "+24h" to 24.0, "+48h" to 48.0, "+72h" to 72.0)) {
+                                    val active = (extra == null && holdH <= 0.0) || (extra != null && kotlin.math.abs(holdH - extra) < 0.01)
+                                    FilterChip(
+                                        selected = active,
+                                        onClick = {
+                                            Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to waitH, "max_hold_hours" to extra))
+                                            stamp++
+                                        },
+                                        label = { Text(label, fontSize = 12.sp) },
+                                    )
+                                }
                             }
                         }
                     }

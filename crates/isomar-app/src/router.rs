@@ -368,6 +368,7 @@ pub fn replay(app: &Rc<AppState>, route_id: i64) -> bool {
         horizon: (!plan.arrives).then_some(end),
         stalled: false,
         nearest: None,
+        stopovers: Vec::new(),
     };
     let mut bounds = Bounds::EMPTY;
     for n in &plan.nodes {
@@ -433,6 +434,7 @@ pub fn open_history(app: &Rc<AppState>, run_id: i64) -> bool {
         horizon: (!first_arrives).then_some(first_end),
         stalled: false,
         nearest: None,
+        stopovers: Vec::new(),
     };
     let mut bounds = Bounds::EMPTY;
     for (_, _, alt) in &tracks {

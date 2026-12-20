@@ -354,7 +354,7 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     }
     let (start, dest) = (r.points[0].pos, r.points[r.points.len() - 1].pos);
     let stops = crate::core::routing::multileg::stopovers_of(&r);
-    let wait_h = crate::core::routing::multileg::total_wait_hours(&stops);
+    let wait_h = crate::core::routing::multileg::total_max_wait_hours(&stops);
     let w = req.prefs.weights.clone();
     job.detail(&gettext("Finding the way by water"));
     let (area, sea_nm, path) = routing::passage_area(app, start, dest).await;

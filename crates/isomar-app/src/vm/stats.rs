@@ -144,6 +144,81 @@ pub fn sections(alts: &[&Alternative]) -> Vec<Section> {
     out
 }
 
+fn cardinal(deg: f64) -> &'static str {
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let idx = (((deg.rem_euclid(360.0) + 22.5) / 45.0).floor() as usize) % 8;
+    DIRS[idx]
+}
+
+/// Anchorage stopovers with wait duration, why the router held, and peak conditions at anchor.
+pub fn stopover_section(reports: &[crate::core::routing::multileg::StopoverReport], cols: usize) -> Option<Section> {
+    if reports.is_empty() {
+        return None;
+    }
+    let span = |text: String| vec![text; cols.max(1)];
+    let mut rows = Vec::new();
+    for r in reports {
+        let total = r.min_wait_hours + r.extra_hold_hours;
+        let stay = if r.extra_hold_hours >= 0.05 {
+            format!("{} → {} · {} ({:.0}h + {:.0}h hold)", local(r.arrive), local(r.depart), hours(total), r.min_wait_hours, r.extra_hold_hours)
+        } else {
+            format!("{} → {} · {}", local(r.arrive), local(r.depart), hours(total))
+        };
+        rows.push((r.name.clone(), span(stay)));
+        rows.push((gettext("Why it waited"), span(r.reason.clone())));
+        let mut cond = match r.stay_max_twd {
+            Some(twd) => format!("Peak {:.0} kn {}", r.stay_max_tws_kn, cardinal(twd)),
+            None => format!("Peak {:.0} kn", r.stay_max_tws_kn),
+        };
+        if let Some(hs) = r.stay_max_wave_m {
+            cond.push_str(&format!(" · waves {hs:.1} m"));
+        }
+        rows.push((gettext("At anchor"), span(cond)));
+    }
+    Some(Section { title: gettext("Anchorage stops"), rows })
+}
+
+/// Compact 3-hourly passage log (start, end, anchorage boundaries, capped at 60 rows).
+pub fn passage_log_section(alt: &Alternative, cols: usize) -> Option<Section> {
+    if alt.path.len() < 2 {
+        return None;
+    }
+    let span = |text: String| vec![text; cols.max(1)];
+    let mut rows = Vec::new();
+    let mut last_t = alt.path[0].time - Duration::hours(4);
+    for (i, n) in alt.path.iter().enumerate() {
+        let is_edge = i == 0 || i + 1 == alt.path.len();
+        let is_anchor = i > 0 && crate::core::routing::multileg::is_anchored_leg(&alt.path[i - 1], n);
+        if !is_edge && !is_anchor && (n.time - last_t) < Duration::hours(3) {
+            continue;
+        }
+        last_t = n.time;
+        let desc = if is_anchor {
+            let h = (n.time - alt.path[i - 1].time).num_seconds() as f64 / 3600.0;
+            format!("At anchor · waiting {}", hours(h))
+        } else if i == 0 {
+            format!("Depart · {:.0} kn {}", n.tws_kn, cardinal(n.twd))
+        } else if n.motoring {
+            format!("Motoring · {:.0} kn {} · {:.1} kn", n.tws_kn, cardinal(n.twd), n.sog_kn)
+        } else {
+            let twa = crate::core::routing::stats::signed_angle(n.twd, n.heading).abs();
+            let pos = match PointOfSail::of(twa) {
+                PointOfSail::CloseHauled => "Close-hauled",
+                PointOfSail::CloseReach => "Close reach",
+                PointOfSail::BeamReach => "Beam reach",
+                PointOfSail::BroadReach => "Broad reach",
+                PointOfSail::Run => "Running",
+            };
+            format!("{pos} · {:.0} kn {} · {:.1} kn", n.tws_kn, cardinal(n.twd), n.sog_kn)
+        };
+        rows.push((local(n.time), span(desc)));
+        if rows.len() >= 60 && i + 1 < alt.path.len() {
+            break;
+        }
+    }
+    Some(Section { title: gettext("Passage log (3 h)"), rows })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -174,18 +174,36 @@ pub fn route(app: &Rc<AppState>, id: i64) -> Option<adw::NavigationPage> {
             .description(gettext("Set a wait time (> 0 h) on intermediate waypoints to plan multi-day anchorage stopovers."))
             .build();
         for (idx, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
-            let row = adw::SpinRow::with_range(0.0, 168.0, 1.0);
-            row.set_title(&str_of(p, "name"));
-            row.set_subtitle(&gettext("Wait hours (0 = pass through)"));
-            row.set_digits(0);
-            row.set_value(p.get("wait_hours").and_then(|v| v.as_f64()).unwrap_or(0.0));
-            let app = app.clone();
-            row.connect_value_notify(move |r| {
+            let wait_row = adw::SpinRow::with_range(0.0, 168.0, 1.0);
+            wait_row.set_title(&str_of(p, "name"));
+            wait_row.set_subtitle(&gettext("Min wait hours (0 = pass through)"));
+            wait_row.set_digits(0);
+            wait_row.set_value(p.get("wait_hours").and_then(|v| v.as_f64()).unwrap_or(0.0));
+
+            let hold_row = adw::SpinRow::with_range(0.0, 96.0, 6.0);
+            hold_row.set_title(&format!("{} — {}", str_of(p, "name"), gettext("weather hold")));
+            hold_row.set_subtitle(&gettext("Max extra hours to wait for better weather"));
+            hold_row.set_digits(0);
+            hold_row.set_value(p.get("max_hold_hours").and_then(|v| v.as_f64()).unwrap_or(0.0));
+
+            let (app1, hold_ref) = (app.clone(), hold_row.clone());
+            wait_row.connect_value_notify(move |r| {
                 let v = r.value();
+                let h = hold_ref.value();
                 let wait = if v > 0.0 { json!(v) } else { json!(null) };
-                let _ = call(&app, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait }));
+                let hold = if v > 0.0 && h > 0.0 { json!(h) } else { json!(null) };
+                let _ = call(&app1, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait, "max_hold_hours": hold }));
             });
-            stops.add(&row);
+            let (app2, wait_ref) = (app.clone(), wait_row.clone());
+            hold_row.connect_value_notify(move |r| {
+                let v = wait_ref.value();
+                let h = r.value();
+                let wait = if v > 0.0 { json!(v) } else { json!(null) };
+                let hold = if v > 0.0 && h > 0.0 { json!(h) } else { json!(null) };
+                let _ = call(&app2, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait, "max_hold_hours": hold }));
+            });
+            stops.add(&wait_row);
+            stops.add(&hold_row);
         }
         content.append(&stops);
     }

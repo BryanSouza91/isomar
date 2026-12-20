@@ -733,7 +733,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     }
     let (start, dest) = (r.points[0].pos, r.points[r.points.len() - 1].pos);
     let stops = crate::core::routing::multileg::stopovers_of(&r);
-    let wait_h = crate::core::routing::multileg::total_wait_hours(&stops);
+    let wait_h = crate::core::routing::multileg::total_max_wait_hours(&stops);
     job.detail(&gettext("Finding the way by water"));
     let (area, sea_nm, path) = passage_area(app, start, dest).await;
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();

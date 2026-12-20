@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 pub struct NavStore {
     pub(crate) conn: Connection,
@@ -154,6 +154,10 @@ impl NavStore {
             // Optional anchorage stopover wait time (hours) on intermediate route waypoints.
             conn.execute_batch("ALTER TABLE route_points ADD COLUMN wait_hours REAL;")?;
         }
+        if v < 11 {
+            // Optional max extra weather-hold hours at intermediate anchorage stopovers.
+            conn.execute_batch("ALTER TABLE route_points ADD COLUMN max_hold_hours REAL;")?;
+        }
         if v < SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         }
@@ -220,7 +224,7 @@ impl NavStore {
             })?
             .collect::<Result<_>>()?;
         let mut pt = self.conn.prepare(
-            "SELECT name, lat, lon, arrival_radius, wait_hours FROM route_points WHERE route_id=?1 ORDER BY seq",
+            "SELECT name, lat, lon, arrival_radius, wait_hours, max_hold_hours FROM route_points WHERE route_id=?1 ORDER BY seq",
         )?;
         for r in routes.iter_mut() {
             r.points = pt
@@ -230,6 +234,7 @@ impl NavStore {
                         pos: LatLon::new(row.get(1)?, row.get(2)?),
                         arrival_radius_nm: row.get(3)?,
                         wait_hours: row.get(4)?,
+                        max_hold_hours: row.get(5)?,
                     })
                 })?
                 .collect::<Result<_>>()?;
@@ -240,10 +245,10 @@ impl NavStore {
     fn write_route_points(&self, id: i64, points: &[RoutePoint]) -> Result<()> {
         self.conn.execute("DELETE FROM route_points WHERE route_id=?1", params![id])?;
         let mut ins = self.conn.prepare(
-            "INSERT INTO route_points(route_id, seq, name, lat, lon, arrival_radius, wait_hours) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO route_points(route_id, seq, name, lat, lon, arrival_radius, wait_hours, max_hold_hours) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         )?;
         for (i, p) in points.iter().enumerate() {
-            ins.execute(params![id, i as i64, p.name, p.pos.lat, p.pos.lon, p.arrival_radius_nm, p.wait_hours])?;
+            ins.execute(params![id, i as i64, p.name, p.pos.lat, p.pos.lon, p.arrival_radius_nm, p.wait_hours, p.max_hold_hours])?;
         }
         Ok(())
     }
@@ -711,6 +716,7 @@ mod tests {
         let mut r = Route::new("Coastal");
         let mut mid = RoutePoint::new("Anchorage", LatLon::new(23.5, -109.5));
         mid.wait_hours = Some(24.0);
+        mid.max_hold_hours = Some(48.0);
         r.points = vec![
             RoutePoint::new("Start", LatLon::new(24.1, -110.3)),
             mid,
@@ -722,6 +728,7 @@ mod tests {
         assert_eq!(loaded[0].id, id);
         assert_eq!(loaded[0].points[0].wait_hours, None);
         assert_eq!(loaded[0].points[1].wait_hours, Some(24.0));
+        assert_eq!(loaded[0].points[1].max_hold_hours, Some(48.0));
         assert_eq!(loaded[0].points[2].wait_hours, None);
     }
 }

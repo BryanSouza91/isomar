@@ -551,6 +551,8 @@ pub struct Exploration {
     /// When the search stopped short: the position of the last front
     /// nearest the destination, by water where the land mask knows the way.
     pub nearest: Option<Nearest>,
+    /// Anchorage stopover reports for multi-leg passages (empty for direct runs).
+    pub stopovers: Vec<super::multileg::StopoverReport>,
 }
 
 /// The position a search that stopped short got nearest the destination.
@@ -1110,7 +1112,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
         })
         .collect();
     let lead = Duration::milliseconds((lead_s * 1000.0) as i64);
-    Ok(Exploration { start, dest, depart, lead, step: Duration::milliseconds((dt_s * 1000.0) as i64), tree, fronts, joins: front_joins, arrived, horizon, stalled, nearest })
+    Ok(Exploration { start, dest, depart, lead, step: Duration::milliseconds((dt_s * 1000.0) as i64), tree, fronts, joins: front_joins, arrived, horizon, stalled, nearest, stopovers: Vec::new() })
 }
 
 /// How the ends of the passage are joined to the open water.

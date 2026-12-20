@@ -292,8 +292,17 @@ pub fn stats(app: &AppState) -> Option<(Vec<String>, Vec<crate::vm::stats::Secti
         return None;
     }
     let alts: Vec<&crate::core::routing::alternatives::Alternative> = p.alts.iter().map(|c| &c.alt).collect();
-    let heads = p.alts.iter().enumerate().map(|(i, _)| (i + 1).to_string()).collect();
-    Some((heads, crate::vm::stats::sections(&alts)))
+    let heads: Vec<String> = p.alts.iter().enumerate().map(|(i, _)| (i + 1).to_string()).collect();
+    let mut sections = crate::vm::stats::sections(&alts);
+    if let Some(stops) = crate::vm::stats::stopover_section(&p.ex.stopovers, heads.len()) {
+        sections.push(stops);
+    }
+    if let Some(alt) = p.alts.get(p.selected).or_else(|| p.alts.first()).map(|c| &c.alt)
+        && let Some(log) = crate::vm::stats::passage_log_section(alt, heads.len())
+    {
+        sections.push(log);
+    }
+    Some((heads, sections))
 }
 
 /// A compact row describing one cached historical routing run.

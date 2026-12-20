@@ -195,7 +195,7 @@ impl Stats {
 
 /// Degrees from the bow to the wind, -180 to 180: positive with the wind
 /// from one side, negative from the other.
-pub(crate) fn signed_angle(twd: f64, heading: f64) -> f64 {
+pub fn signed_angle(twd: f64, heading: f64) -> f64 {
     (twd - heading + 540.0).rem_euclid(360.0) - 180.0
 }
 
