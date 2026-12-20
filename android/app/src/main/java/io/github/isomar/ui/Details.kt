@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import io.github.isomar.Chip
 import io.github.isomar.DeparturesInfo
 import io.github.isomar.Detail
+import io.github.isomar.HistoryRow
 import io.github.isomar.Model
 import io.github.isomar.StatsTable
 import io.github.isomar.TaskSheet
@@ -355,6 +356,9 @@ private fun RoutingDetail(id: Long, window: Boolean) {
     var maxWind by remember(id) { mutableDoubleStateOf(35.0) }
     var perf by remember(id) { mutableDoubleStateOf(100.0) }
     var adjust by remember { mutableStateOf(false) }
+    var cachedOnly by remember { mutableStateOf(false) }
+    var cachedSummary by remember { mutableStateOf("") }
+    val metered = remember { Model.isMeteredNetwork() }
     val forecasts = remember(id) { mutableStateListOf(Model.weather.model) }
     var cautious by remember(id) { mutableStateOf(false) }
     var currents by remember(id) { mutableStateOf(true) }
@@ -374,6 +378,8 @@ private fun RoutingDetail(id: Long, window: Boolean) {
             summary = listOf(Chip(null, way, way), Chip("distance", nm, nm))
         }
         ends?.str("departure")?.takeIf { it.isNotEmpty() }?.let { leave = it }
+        cachedSummary = ends?.str("cached_summary") ?: ""
+        cachedOnly = ends?.bool("cached_only") == true || metered
         val d = Model.dict("window_defaults", Model.args("id" to id)) ?: return@LaunchedEffect
         d.str("earliest").takeIf { it.isNotEmpty() }?.let { earliest = it }
         days = d.num("days") ?: 3.0
@@ -417,11 +423,27 @@ private fun RoutingDetail(id: Long, window: Boolean) {
         BoxedList {
             Model.weather.models.forEachIndexed { i, m ->
                 if (i > 0) ListDivider()
-                SwitchRow(m.label, m.id in forecasts, subtitle = if (m.loaded) m.detail else "None loaded: downloaded first. ${m.about}") { on -> if (on) forecasts.add(m.id) else forecasts.remove(m.id) }
+                SwitchRow(
+                    m.label,
+                    m.id in forecasts,
+                    subtitle = if (m.loaded) {
+                        val age = m.ageHours?.let { h -> if (m.stale) "Stale · ${h}h old. " else "${h}h old. " } ?: ""
+                        "$age${m.detail}"
+                    } else {
+                        "None loaded: downloaded first. ${m.about}"
+                    },
+                ) { on -> if (on) forecasts.add(m.id) else forecasts.remove(m.id) }
             }
         }
         BoxedList {
             SwitchRow("Sail in the current", currents, subtitle = currentsDetail) { currents = it }
+            ListDivider()
+            val cacheSubtitle = if (metered) {
+                "On cellular: protecting data (0 MB). $cachedSummary"
+            } else {
+                cachedSummary.ifEmpty { "Route offline without downloading forecasts or currents" }
+            }
+            SwitchRow("Use cached weather only", cachedOnly, subtitle = cacheSubtitle) { cachedOnly = it }
         }
         if (window && forecasts.size > 1) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -464,14 +486,46 @@ private fun RoutingDetail(id: Long, window: Boolean) {
             onClick = {
                 Model.job("route") {
                     val models = Model.weather.models.map { it.id }.filter { it in forecasts }
-                    val e = if (!window) Model.send("route_compute", Model.args("id" to id, "departure" to leave, "boat" to boat, "models" to models, "currents" to currents))
-                    else Model.send("window_run", Model.args("id" to id, "earliest" to earliest, "days" to days, "step_hours" to stepHours, "weights" to weights.toMap(), "boat" to boat, "models" to models, "cautious" to cautious, "currents" to currents))
+                    val e = if (!window) Model.send("route_compute", Model.args("id" to id, "departure" to leave, "boat" to boat, "models" to models, "currents" to currents, "cached_only" to cachedOnly))
+                    else Model.send("window_run", Model.args("id" to id, "earliest" to earliest, "days" to days, "step_hours" to stepHours, "weights" to weights.toMap(), "boat" to boat, "models" to models, "cautious" to cautious, "currents" to currents, "cached_only" to cachedOnly))
                     if (e != null) Model.error = io.github.isomar.ErrorRequest(if (window) "Best departure" else "Weather route", e)
                 }
             },
             modifier = Modifier.fillMaxWidth().padding(16.dp).height(Size.hitMinAndroid).jobBusy(Model.busy("route")),
         ) { JobLabel(if (window) "Find the best departure" else "Compute the route", Model.busy("route")) }
         EmptyText("The forecast for the passage is downloaded first if it is not already loaded. Planning only: not for navigation.")
+
+        var historyTick by remember { mutableStateOf(0) }
+        val history = remember(id, Model.routerCard, Model.departures, historyTick) {
+            Model.call<List<HistoryRow>>("route_history", Model.args("id" to id)) ?: emptyList()
+        }
+        if (history.isNotEmpty()) {
+            SectionHeader("Recent runs") {
+                if (history.size >= 2) {
+                    TextButton(onClick = {
+                        Model.call<StatsTable>("route_history_compare", Model.args("id" to id))?.let { Model.sheet = TaskSheet.Stats(it) }
+                    }) { Text("Compare") }
+                }
+            }
+            BoxedList {
+                history.forEachIndexed { idx, h ->
+                    if (idx > 0) ListDivider()
+                    Row(
+                        Modifier.fillMaxWidth().clickable { Model.send("route_history_open", Model.args("run_id" to h.id)) }.padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${h.depart} · ${h.models}", fontSize = 15.sp, maxLines = 1)
+                            Text("${h.summary} · ${h.kind} · saved ${h.created}", fontSize = 12.sp, color = c(Tok.textMuted), maxLines = 2)
+                        }
+                        IconButton(onClick = {
+                            Model.send("route_history_delete", Model.args("run_id" to h.id))
+                            historyTick++
+                        }) { Icon(Icons.Outlined.Close, "Delete run") }
+                    }
+                }
+            }
+        }
 
         Spacer(Modifier.height(32.dp))
     }

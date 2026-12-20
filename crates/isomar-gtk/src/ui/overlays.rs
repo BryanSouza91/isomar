@@ -742,7 +742,16 @@ impl RouterCard {
                 isomar_app::router::use_choice(&a, i);
             }
         });
+        let export_gpx = gtk::Button::with_label(&gettext("Export GPX"));
+        export_gpx.set_sensitive(!c.alternatives.is_empty());
+        let a = Rc::downgrade(&app);
+        export_gpx.connect_clicked(move |_| {
+            if let (Some(a), Some(i)) = (a.upgrade(), selected) {
+                super::gpx::export_router_gpx(&a, i);
+            }
+        });
         buttons.append(&stats);
+        buttons.append(&export_gpx);
         buttons.append(&discard);
         if !c.replay {
             buttons.append(&use_btn);

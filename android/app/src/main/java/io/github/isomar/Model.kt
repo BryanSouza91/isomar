@@ -133,6 +133,8 @@ object Model {
     var sound: (String) -> Unit = {}
     var openUrl: (String) -> Unit = {}
     var pickFile: (kind: String) -> Unit = {}
+    /** True when the active network is metered (e.g. cellular), to default routing to cached-only. */
+    var isMeteredNetwork: () -> Boolean = { false }
     /** Asks where to save a file called `name`, writes it with `write` (a path to write to; an error or null), then copies it there. */
     var saveAs: (name: String, write: (String) -> String?) -> Unit = { _, _ -> }
     /** The connections changed: the app holds the Wi-Fi's multicast lock while a UDP one is on. */

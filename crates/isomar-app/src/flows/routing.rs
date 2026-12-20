@@ -180,7 +180,8 @@ pub fn use_alternative(app: &Rc<AppState>, source: &Route, depart: chrono::DateT
             if let Some(c) = &check {
                 plan.checks = check_route(app, &r.points.iter().map(|p| p.pos).collect::<Vec<_>>(), depart, c);
             }
-            if let Err(e) = app.session.borrow_mut().save_plan(r.id, &plan) {
+            let source_id = (source.id > 0 && app.session.borrow().routes.iter().any(|sr| sr.id == source.id)).then_some(source.id);
+            if let Err(e) = app.session.borrow_mut().save_plan_for(r.id, source_id, &plan) {
                 app.toast(&gettext_f("The route is saved, but not its statistics and forecast: {e}", &[("e", &e.to_string())]));
             }
             let mut msg = passage_text(&r.name, alt, depart);
@@ -260,22 +261,60 @@ pub fn passage_hours(sea_nm: f64) -> f64 {
     sea_nm / 3.0 + 24.0
 }
 
+/// Loads disk-cached GRIBs for `source` into memory if nothing is loaded yet.
+fn load_cached_source(app: &Rc<AppState>, source: Source) {
+    if app.weather.borrow().store_of(source).is_some_and(|st| !st.is_empty()) {
+        return;
+    }
+    let cache = crate::core::weather::cache::Cache::new(&crate::core::datadir::cache_dir());
+    let (store, n) = cache.load_source(source, Utc::now(), chrono::Duration::days(14));
+    if n > 0 && !store.is_empty() {
+        isomar_core::log!("route: loaded {n} cached files for {}", source.label());
+        app.weather.borrow_mut().store_of_mut(source).merge(store);
+    }
+}
+
+/// Concise summary of what is cached/loaded for `sources` (e.g. `"GFS 12Z (3h old), ECMWF IFS 00Z (15h old)"`).
+pub fn cached_weather_summary(app: &AppState, sources: &[Source]) -> String {
+    let w = app.weather.borrow();
+    let now = Utc::now();
+    let parts: Vec<String> = sources
+        .iter()
+        .filter_map(|s| {
+            let run = w.store_of(*s)?.latest_run()?;
+            let age_h = (now - run).num_hours().max(0);
+            Some(gettext_f("{model} {run} ({h}h old)", &[("model", s.label()), ("run", &run.format("%HZ").to_string()), ("h", &age_h.to_string())]))
+        })
+        .collect();
+    if parts.is_empty() {
+        gettext("No cached forecast loaded for selected models")
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Fetches `source`'s forecast for the box round `points` and `area` (and `extra` groups besides wind
 /// and pressure), unless what is loaded already covers it, and shows it. The box is rounded outwards
 /// to whole `FORECAST_LATTICE_DEG`, so a route nudged a little asks for the same forecast and finds it
-/// loaded (or in the cache). Forecasts of other areas stay loaded beside the new one. GFS is fetched
-/// to its end, as its downloads are small; a model downloaded whole-globe only as far as `until`.
-/// False when the download was cancelled or failed.
-pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>) -> bool {
+/// loaded (or in the cache). If a saved cruising region contains the passage, that full region box is
+/// used so chained routes reuse one forecast. When `cached_only` is true, nothing is downloaded.
+/// False when the download was cancelled, failed, or cached data does not cover the passage.
+pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, cached_only: bool) -> bool {
     crate::flows::weather::show_source(app, source);
     let mut points = points.to_vec();
     points.extend([LatLon::new(area.min_lat, area.min_lon), LatLon::new(area.max_lat, area.max_lon)]);
     let Some(mut req) = planner::route_request(source, &points) else { return true };
     req.area = req.area.outward(FORECAST_LATTICE_DEG);
+    // Expand to the saved cruising region when the passage lies inside it so all legs share one box.
+    if let Some(cr) = app.settings.borrow().cruising_region
+        && cr.contains_area(&req.area)
+    {
+        req.area = cr.to_area().outward(FORECAST_LATTICE_DEG);
+    }
     // A regional model: its parent's forecast first, for around it and after it, then its own over the
     // part of the passage it covers.
     if let Some(parent) = source.parent() {
-        if !Box::pin(ensure_forecast(app, parent, &points, area, extra, until)).await {
+        if !Box::pin(ensure_forecast(app, parent, &points, area, extra, until, cached_only)).await {
             return false;
         }
         crate::flows::weather::show_source(app, source);
@@ -292,6 +331,12 @@ pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLo
         // Pressure is only for the isobars, and from a whole-globe or whole-Europe model it would add a
         // quarter to the download.
         req.groups.retain(|g| *g != Group::Pressure);
+    }
+    load_cached_source(app, source);
+    if cached_only {
+        let has_wind = app.weather.borrow().store_of(source).is_some_and(|st| st.wind_range_in(Some(&area)).is_some());
+        isomar_core::log!("route: cached-only {} over {:?}: {}", source.label(), area, if has_wind { "available" } else { "missing" });
+        return has_wind;
     }
     // Not inside the `if`: the borrow must end before the download takes its own.
     let covered = app.weather.borrow().store_of(source).is_some_and(|st| planner::covers(st, &req, Utc::now()));
@@ -360,9 +405,11 @@ pub async fn passage_area(app: &Rc<AppState>, start: LatLon, dest: LatLon) -> (B
 /// strait its margin closes, like Messina at 0.01 degree), at most this many.
 const MAX_CUTS: usize = 6;
 
-/// The router's land mask for the passage, and how many land tiles could
-/// not be had.
-pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bounds, sea_nm: f64, path: &[LatLon]) -> (DetailedLand, usize) {
+/// The router's land and shallow-water mask for the passage, and how many land tiles could
+/// not be had. Loads existing depth grids plus cached (or downloadable when `!cached_only`)
+/// global GEBCO/EMODnet tiles and masks cells shallower than `Settings::safety_depth`.
+pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bounds, sea_nm: f64, path: &[LatLon], cached_only: bool) -> (DetailedLand, usize) {
+    use rayon::prelude::*;
     // The finest local coast, plus the downloaded land for what it does not
     // reach (a foreign shore inside a local store's bounding box). Both are
     // rasterised as a union, so overlapping them does no harm.
@@ -380,8 +427,32 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bo
         missing_tiles += missing;
         detail.push((db, polys));
     }
-    let mut land = bg(move || {
-        DetailedLand::new(RasterLand::from_polygons(b, res, &polygons, 1), detail.iter().map(|(db, polys)| RasterLand::from_polygons(*db, DETAIL_RES, polys, 1)).collect())
+    let safety_depth_m = f64::from(app.settings.borrow().safety_depth).max(0.0);
+    let (mut depth_grids, wanted_depth) = {
+        let depth = app.depth.borrow();
+        let grids = depth.as_ref().map(|d| d.grids_in(&b)).unwrap_or_default();
+        let wanted: Vec<_> = crate::core::chart::gebco::tiles_for(&b, 64)
+            .into_iter()
+            .filter(|k| !depth.as_ref().is_some_and(|d| d.has_tile(k)))
+            .collect();
+        (grids, wanted)
+    };
+    let download_depth = !cached_only && !crate::debug::offline();
+    let (mut land, depth_grids) = bg(move || {
+        let loaded: Vec<_> = wanted_depth
+            .par_iter()
+            .filter_map(|k| crate::emodnet::load_tile(k, download_depth).ok().flatten())
+            .collect();
+        for g in loaded {
+            depth_grids.push(Arc::new(g));
+        }
+        let mut base = RasterLand::from_polygons(b, res, &polygons, 1);
+        base.mask_shallows(&depth_grids, safety_depth_m);
+        let mut detail_masks: Vec<RasterLand> = detail.iter().map(|(db, polys)| RasterLand::from_polygons(*db, DETAIL_RES, polys, 1)).collect();
+        for d in &mut detail_masks {
+            d.mask_shallows(&depth_grids, safety_depth_m);
+        }
+        (DetailedLand::new(base, detail_masks), depth_grids)
     })
     .await;
     // Where the way by water is cut off in the mask, a fine mask opens it.
@@ -402,8 +473,11 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bo
         polys.extend(tile_land);
         missing_tiles += missing;
         isomar_core::log!("route: a fine mask where the way by water is cut, {cb:?}");
+        let dg = depth_grids.clone();
         land = bg(move || {
-            land.detail.push(RasterLand::from_polygons(cb, DETAIL_RES, &polys, 1));
+            let mut dm = RasterLand::from_polygons(cb, DETAIL_RES, &polys, 1);
+            dm.mask_shallows(&dg, safety_depth_m);
+            land.detail.push(dm);
             land
         })
         .await;
@@ -486,6 +560,26 @@ fn fit_passage(app: &Rc<AppState>, start: LatLon, dest: LatLon) {
     app.canvas.fit_bounds(&Bounds { min_lon: start.lon.min(dest.lon) - dlon, max_lon: start.lon.max(dest.lon) + dlon, min_lat: start.lat.min(dest.lat) - dlat, max_lat: start.lat.max(dest.lat) + dlat });
 }
 
+/// Saves a cached routing run to SQLite history when `source_route_id > 0` and `tracks` is non-empty.
+pub(crate) fn record_history(
+    app: &AppState,
+    source_route_id: i64,
+    kind: &str,
+    depart: chrono::DateTime<Utc>,
+    dest: LatLon,
+    currents: Option<String>,
+    tracks: Vec<crate::core::routing::history::HistoryModelTrack>,
+) {
+    if source_route_id <= 0 || tracks.is_empty() {
+        return;
+    }
+    let polar = crate::polars::active_name(app);
+    let data = crate::core::routing::history::RoutingRunData { depart, dest, polar, currents, tracks };
+    if let Err(e) = app.session.borrow().save_routing_run(source_route_id, kind, &data) {
+        isomar_core::log!("route: failed to cache routing run: {e}");
+    }
+}
+
 /// Previews what a search found, with the end-of-search signal when it was searched just now
 /// (`signal`). Returns whether the statistics should open at once.
 fn show_found(app: &Rc<AppState>, source: NavRoute, search: &Search, ex: isochrone::Exploration, missing_tiles: usize, signal: bool) -> bool {
@@ -498,6 +592,16 @@ fn show_found(app: &Rc<AppState>, source: NavRoute, search: &Search, ex: isochro
     preview.model = search.source;
     preview.currents = currents_text(app, &search.area);
     if signal {
+        if let Some(best) = preview.alts.first() {
+            let forecast_run = app.weather.borrow().store_of(search.source).and_then(|st| st.latest_run());
+            let track = crate::core::routing::history::HistoryModelTrack {
+                source: search.source,
+                forecast_run,
+                arrives: best.alt.arrives,
+                nodes: best.alt.path.clone(),
+            };
+            record_history(app, preview.source.id, "route", preview.ex.depart, preview.ex.dest, preview.currents.clone(), vec![track]);
+        }
         signal_found(app, &preview);
     }
     let stats = crate::router::show(app, preview);
@@ -551,6 +655,8 @@ pub struct RouteRequest {
     pub boat: BoatParams,
     /// The forecast models to route on: one search each, compared when there are several.
     pub sources: Vec<Source>,
+    /// Route strictly from cached/loaded forecasts and currents without hitting the network.
+    pub cached_only: bool,
 }
 
 /// `sources` in `Source::ALL`'s order without repeats, or the model shown when there are none.
@@ -561,18 +667,21 @@ pub fn models_of(app: &AppState, sources: &[Source]) -> Vec<Source> {
 
 /// Fetches each model's forecast for the passage, and keeps the models whose forecast came and
 /// covers `depart`. When none does, the reason is told and the list is empty.
-pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Source], points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, depart: chrono::DateTime<Utc>, title: &str) -> Vec<Source> {
+#[allow(clippy::too_many_arguments)]
+pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Source], points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, depart: chrono::DateTime<Utc>, title: &str, cached_only: bool) -> Vec<Source> {
     let mut ok = Vec::new();
     let mut problem = None;
     for (i, src) in sources.iter().enumerate() {
-        let detail = if sources.len() > 1 {
+        let detail = if cached_only {
+            gettext_f("Checking cached {model} forecast", &[("model", src.label())])
+        } else if sources.len() > 1 {
             gettext_f("Getting the {model} forecast ({i} of {n})", &[("model", src.label()), ("i", &(i + 1).to_string()), ("n", &sources.len().to_string())])
         } else {
             gettext_f("Getting the {model} forecast", &[("model", src.label())])
         };
         job.detail(&detail);
         let extra: Vec<Group> = extra.iter().copied().filter(|g| src.has(*g)).collect();
-        if !ensure_forecast(app, *src, points, area, &extra, until).await {
+        if !ensure_forecast(app, *src, points, area, &extra, until, cached_only).await {
             continue;
         }
         let range = app.weather.borrow().store_of(*src).and_then(|st| st.wind_range_in(Some(&area)));
@@ -585,8 +694,13 @@ pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Sourc
         }
     }
     if ok.is_empty() {
-        if let Some(p) = problem {
-            app.show_error(title, &p);
+        let msg = if cached_only {
+            gettext("No cached forecast covers this passage. Switch off 'Use cached weather only' or sync your cruising region on Wi-Fi.")
+        } else {
+            problem.unwrap_or_default()
+        };
+        if !msg.is_empty() {
+            app.show_error(title, &msg);
         }
     } else if ok.len() < sources.len() {
         let left: Vec<&str> = sources.iter().filter(|s| !ok.contains(s)).map(|s| s.label()).collect();
@@ -619,11 +733,11 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     let (area, sea_nm, path) = passage_area(app, start, dest).await;
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
     let until = req.depart + chrono::Duration::minutes((passage_hours(sea_nm) * 60.0) as i64);
-    let models = forecasts_for(app, job, &models_of(app, &req.sources), &points, area, &[], until, req.depart, &gettext("No route found")).await;
+    let models = forecasts_for(app, job, &models_of(app, &req.sources), &points, area, &[], until, req.depart, &gettext("No route found"), req.cached_only).await;
     if models.is_empty() {
         return;
     }
-    crate::flows::currents::ensure(app, job, area, start, dest, until).await;
+    crate::flows::currents::ensure(app, job, area, start, dest, until, req.cached_only).await;
     // The active polar of the library.
     let polar = Arc::new(crate::polars::active(app));
     let mut settings = settings_for_distance(sea_nm);
@@ -631,7 +745,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     req.boat.apply(&mut settings);
     settings.weights = Some(app.settings.borrow().weather_window.weights.clone());
     job.detail(&gettext("Preparing the land"));
-    let (land, missing_tiles) = prepare_land(app, start, dest, area, sea_nm, &path).await;
+    let (land, missing_tiles) = prepare_land(app, start, dest, area, sea_nm, &path, req.cached_only).await;
     let search = Search { source: models[0], start, dest, polar, settings, area, land: Arc::new(land) };
 
     let progress = Arc::new(Progress::default());
@@ -717,6 +831,21 @@ pub async fn compute_models(app: &Rc<AppState>, route: NavRoute, search: &Search
             preview.end = preview.runs.iter().map(|r| r.best.end).fold(preview.end, chrono::DateTime::max);
             preview.t = preview.end;
             preview.comparison = Some(crate::router::Comparison { polar, settings, area: b, cross, agree });
+            {
+                let w = app.weather.borrow();
+                let tracks: Vec<crate::core::routing::history::HistoryModelTrack> = preview
+                    .runs
+                    .iter()
+                    .map(|r| crate::core::routing::history::HistoryModelTrack {
+                        source: r.model,
+                        forecast_run: w.store_of(r.model).and_then(|st| st.latest_run()),
+                        arrives: r.best.arrives,
+                        nodes: r.best.path.clone(),
+                    })
+                    .collect();
+                drop(w);
+                record_history(app, preview.source.id, "route", preview.ex.depart, preview.ex.dest, preview.currents.clone(), tracks);
+            }
             signal_found(app, &preview);
             let stats = crate::router::show(app, preview);
             if missing_tiles > 0 {

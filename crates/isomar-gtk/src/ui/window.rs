@@ -292,7 +292,7 @@ impl MainWindow {
                     && !stats_shown.replace(true)
                     && let Some((heads, sections)) = isomar_app::vm::router::stats(app)
                 {
-                    super::routing_stats::show_sections(&gettext("Route statistics"), &heads, &sections);
+                    super::routing_stats::present_sections(&gettext("Route statistics"), &heads, &sections);
                 }
                 router_card.update(card.as_ref());
                 // Best departure's results, on the weather routing page.

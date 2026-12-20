@@ -196,6 +196,11 @@ pub fn card(app: &AppState) -> Option<Card> {
     let time = || p.ex.horizon.map(local).unwrap_or_default();
     let (title, mut note, failure) = match &p.ex.arrived {
         _ if p.replay.is_some() => replay_text(p),
+        _ if p.history_note.is_some() => (
+            gettext("Cached weather route"),
+            p.history_note.clone().unwrap_or_default(),
+            p.alts.first().is_none_or(|c| !c.alt.arrives),
+        ),
         Some(r) => (
             gettext("Weather route"),
             if touch {
@@ -255,7 +260,7 @@ pub fn card(app: &AppState) -> Option<Card> {
         })
         .collect();
     let (models, verdict) = models_and_verdict(p);
-    Some(Card { title, note, failure, alternatives, can_add: p.replay.is_none() && p.alts.len() < ALT_COLOURS.len(), replay: p.replay.is_some(), models, verdict })
+    Some(Card { title, note, failure, alternatives, can_add: p.replay.is_none() && p.history_note.is_none() && p.alts.len() < ALT_COLOURS.len(), replay: p.replay.is_some(), models, verdict })
 }
 
 /// Adds an alternative ending at the point of the front nearest to (`lat`, `lon`).
@@ -289,6 +294,118 @@ pub fn stats(app: &AppState) -> Option<(Vec<String>, Vec<crate::vm::stats::Secti
     let alts: Vec<&crate::core::routing::alternatives::Alternative> = p.alts.iter().map(|c| &c.alt).collect();
     let heads = p.alts.iter().enumerate().map(|(i, _)| (i + 1).to_string()).collect();
     Some((heads, crate::vm::stats::sections(&alts)))
+}
+
+/// A compact row describing one cached historical routing run.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct HistoryRow {
+    pub id: i64,
+    pub created: String,
+    pub created_ts: i64,
+    pub kind: String,
+    pub depart: String,
+    pub depart_ts: i64,
+    pub models: String,
+    pub polar: String,
+    pub summary: String,
+    pub arrives: bool,
+}
+
+/// Lists recent cached routing runs for `route_id`, newest first.
+pub fn history_list(app: &AppState, route_id: i64) -> Vec<HistoryRow> {
+    let Ok(rows) = app.session.borrow().routing_runs(route_id) else { return Vec::new() };
+    rows.into_iter()
+        .map(|h| {
+            let kind = if h.kind == "window" { gettext("Best departure") } else { gettext("Weather route") };
+            let mut summary = format!("{} · {:.0} nm · max {:.0} kn", hours_text(h.summary.hours), h.summary.distance_nm, h.summary.max_tws_kn);
+            if let Some(spread) = h.summary.spread_hours {
+                summary.push_str(&format!(" · ±{}", hours_text(spread / 2.0)));
+            }
+            HistoryRow {
+                id: h.id,
+                created: h.created_at.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string(),
+                created_ts: h.created_at.timestamp(),
+                kind,
+                depart: local(h.depart),
+                depart_ts: h.depart.timestamp(),
+                models: h.models,
+                polar: h.polar,
+                summary,
+                arrives: h.summary.arrives,
+            }
+        })
+        .collect()
+}
+
+/// Compares cached routing runs side-by-side. If `run_ids` is empty, compares up to the 4 most
+/// recent runs for `route_id`.
+pub fn history_compare(app: &AppState, route_id: Option<i64>, run_ids: &[i64]) -> Option<(Vec<String>, Vec<crate::vm::stats::Section>)> {
+    let s = app.session.borrow();
+    let ids: Vec<i64> = if !run_ids.is_empty() {
+        run_ids.to_vec()
+    } else {
+        s.routing_runs(route_id?).ok()?.into_iter().take(4).map(|h| h.id).collect()
+    };
+    let mut loaded = Vec::new();
+    for id in ids {
+        if let Ok(Some((h, d))) = s.routing_run(id)
+            && let Some(alt) = d.primary_alternative()
+        {
+            loaded.push((h, alt));
+        }
+    }
+    if loaded.len() < 2 {
+        return None;
+    }
+    let heads: Vec<String> = loaded
+        .iter()
+        .map(|(h, _)| format!("{} · {}", h.created_at.with_timezone(&chrono::Local).format("%d %b %H:%M"), h.models))
+        .collect();
+    let base_end = loaded[0].1.end;
+    let base_max_tws = loaded[0].0.summary.max_tws_kn;
+    let info = crate::vm::stats::Section {
+        title: gettext("Run info"),
+        rows: vec![
+            (gettext("Saved"), loaded.iter().map(|(h, _)| h.created_at.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string()).collect()),
+            (gettext("Kind"), loaded.iter().map(|(h, _)| if h.kind == "window" { gettext("Best departure") } else { gettext("Weather route") }).collect()),
+            (gettext("Departure"), loaded.iter().map(|(h, _)| local(h.depart)).collect()),
+            (gettext("Models"), loaded.iter().map(|(h, _)| h.models.clone()).collect()),
+            (gettext("Polar"), loaded.iter().map(|(h, _)| h.polar.clone()).collect()),
+            (
+                gettext("ETA vs. latest"),
+                loaded
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, a))| {
+                        if i == 0 {
+                            gettext("Latest")
+                        } else {
+                            let mins = (a.end - base_end).num_minutes();
+                            if mins == 0 { "0 min".into() } else { format!("{:+}", mins) + " min" }
+                        }
+                    })
+                    .collect(),
+            ),
+            (
+                gettext("Max wind vs. latest"),
+                loaded
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (h, _))| {
+                        if i == 0 {
+                            gettext("Latest")
+                        } else {
+                            format!("{:+.0} kn", h.summary.max_tws_kn - base_max_tws)
+                        }
+                    })
+                    .collect(),
+            ),
+        ],
+    };
+    let alts: Vec<&crate::core::routing::alternatives::Alternative> = loaded.iter().map(|(_, a)| a).collect();
+    let mut sections = vec![info];
+    sections.extend(crate::vm::stats::sections(&alts));
+    Some((heads, sections))
 }
 
 #[cfg(test)]

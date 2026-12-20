@@ -84,6 +84,138 @@ fn the_weather_estimate_needs_a_valid_area() {
 }
 
 #[test]
+fn cruising_region_and_cached_only_defaults_work() {
+    let app = app();
+    assert!(call(&app, "weather_page", &Value::Null)["cruising_region"].is_null());
+    let r = call(&app, "weather_cruising_region_set", &Value::Null);
+    assert!(r.get("error").is_none(), "{r}");
+    assert!(call(&app, "weather_page", &Value::Null)["cruising_region"]["label"].is_string());
+    assert!(app.settings.borrow().cruising_region.is_some());
+    call(&app, "weather_cruising_region_clear", &Value::Null);
+    assert!(call(&app, "weather_page", &Value::Null)["cruising_region"].is_null());
+    assert!(app.settings.borrow().cruising_region.is_none());
+
+    let mut route = crate::core::nav::model::Route::new("Test");
+    route.points.push(crate::core::nav::model::RoutePoint::new("A", LatLon::new(48.0, -4.0)));
+    route.points.push(crate::core::nav::model::RoutePoint::new("B", LatLon::new(48.5, -3.5)));
+    let id = app.session.borrow_mut().save_route(&route).unwrap().id;
+    let rd = call(&app, "route_defaults", &json!({ "id": id }));
+    assert_eq!(rd["cached_only"], false);
+    assert!(rd["cached_summary"].is_string());
+    let wd = call(&app, "window_defaults", &json!({ "id": id }));
+    assert_eq!(wd["cached_only"], false);
+    assert!(wd["cached_summary"].is_string());
+}
+
+#[test]
+fn passage_sort_weather_horizons_and_stale_threshold() {
+    let app = app();
+    assert_eq!(call(&app, "passage", &Value::Null)["sort"], "recent");
+    let res = call(&app, "passage_sort", &json!({ "sort": "departure" }));
+    assert_eq!(res["sort"], "departure");
+    assert_eq!(call(&app, "passage", &Value::Null)["sort"], "departure");
+
+    let w = call(&app, "weather_page", &Value::Null);
+    assert_eq!(w["stale_after_hours"], 12);
+    assert_eq!(w["horizons"].as_array().unwrap().len(), 6);
+    assert_eq!(w["cruising_region_days"], 7);
+    assert_eq!(call(&app, "weather_region_days_set", &json!({ "days": 14 }))["days"], 14);
+    assert_eq!(call(&app, "weather_page", &Value::Null)["cruising_region_days"], 14);
+}
+
+#[test]
+fn routing_history_list_open_compare_and_delete() {
+    use crate::core::routing::history::{HistoryModelTrack, RoutingRunData};
+    use crate::core::routing::isochrone::Node;
+    use crate::core::weather::source::Source;
+
+    let app = app();
+    let mut route = crate::core::nav::model::Route::new("Passage");
+    route.points.push(crate::core::nav::model::RoutePoint::new("A", LatLon::new(24.1, -110.3)));
+    route.points.push(crate::core::nav::model::RoutePoint::new("B", LatLon::new(23.2, -106.4)));
+    let rid = app.session.borrow_mut().save_route(&route).unwrap().id;
+    let t0 = chrono::Utc::now();
+    let make = |hrs: i64| RoutingRunData {
+        depart: t0,
+        dest: LatLon::new(23.2, -106.4),
+        polar: "Cruiser".into(),
+        currents: None,
+        tracks: vec![HistoryModelTrack {
+            source: Source::Gfs,
+            forecast_run: Some(t0),
+            arrives: true,
+            nodes: vec![
+                Node { pos: LatLon::new(24.1, -110.3), time: t0, cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 12.0, twd: 320.0, motoring: false, current: (0.0, 0.0) },
+                Node { pos: LatLon::new(23.2, -106.4), time: t0 + chrono::Duration::hours(hrs), cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 16.0, twd: 310.0, motoring: false, current: (0.0, 0.0) },
+            ],
+        }],
+    };
+    let r1 = app.session.borrow().save_routing_run(rid, "route", &make(30)).unwrap();
+    let r2 = app.session.borrow().save_routing_run(rid, "window", &make(33)).unwrap();
+
+    let list = call(&app, "route_history", &json!({ "id": rid }));
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    let cmp = call(&app, "route_history_compare", &json!({ "id": rid }));
+    assert_eq!(cmp["heads"].as_array().unwrap().len(), 2);
+    assert!(cmp["sections"].as_array().unwrap().len() >= 2);
+
+    let open = call(&app, "route_history_open", &json!({ "run_id": r2 }));
+    assert_eq!(open["ok"], true);
+    assert!(vm::router::card(&app).unwrap().title.contains("Cached"));
+
+    let del = call(&app, "route_history_delete", &json!({ "run_id": r1 }));
+    assert_eq!(del["ok"], true);
+    assert_eq!(call(&app, "route_history", &json!({ "id": rid })).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn router_export_gpx_exports_preview_and_rejects_missing_preview() {
+    use crate::core::routing::history::{HistoryModelTrack, RoutingRunData};
+    use crate::core::routing::isochrone::Node;
+    use crate::core::weather::source::Source;
+
+    let app = app();
+    let tmp = std::env::temp_dir().join(format!("isomar_router_export_test_{}.gpx", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    let err = call(&app, "router_export_gpx", &json!({ "path": tmp.to_string_lossy() }));
+    assert!(err.get("error").is_some(), "expected error without open preview, got {err}");
+
+    let mut route = crate::core::nav::model::Route::new("ExportTest");
+    route.points.push(crate::core::nav::model::RoutePoint::new("A", LatLon::new(24.1, -110.3)));
+    route.points.push(crate::core::nav::model::RoutePoint::new("B", LatLon::new(23.2, -106.4)));
+    let rid = app.session.borrow_mut().save_route(&route).unwrap().id;
+    let t0 = chrono::Utc::now();
+    let data = RoutingRunData {
+        depart: t0,
+        dest: LatLon::new(23.2, -106.4),
+        polar: "Cruiser".into(),
+        currents: None,
+        tracks: vec![HistoryModelTrack {
+            source: Source::Gfs,
+            forecast_run: Some(t0),
+            arrives: true,
+            nodes: vec![
+                Node { pos: LatLon::new(24.1, -110.3), time: t0, cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 12.0, twd: 320.0, motoring: false, current: (0.0, 0.0) },
+                Node { pos: LatLon::new(23.2, -106.4), time: t0 + chrono::Duration::hours(24), cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 16.0, twd: 310.0, motoring: false, current: (0.0, 0.0) },
+            ],
+        }],
+    };
+    let run_id = app.session.borrow().save_routing_run(rid, "route", &data).unwrap();
+    let open = call(&app, "route_history_open", &json!({ "run_id": run_id }));
+    assert_eq!(open["ok"], true);
+
+    let res = call(&app, "router_export_gpx", &json!({ "path": tmp.to_string_lossy() }));
+    assert!(res["waypoints"].as_u64() >= Some(2), "unexpected result: {res}");
+    let xml = std::fs::read_to_string(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(xml.contains("<rtept"));
+    assert!(xml.contains("<time>"));
+    assert!(xml.contains("<cmt>"));
+}
+
+#[test]
 fn one_field_colours_the_sea_and_wave_arrows_go_over_either() {
     let app = app();
     let page = || call(&app, "weather_page", &Value::Null);

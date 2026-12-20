@@ -92,8 +92,8 @@ pub(crate) fn ramp(pal: &Palette, stops: &[(f32, Token)], v: f32) -> Rgba {
     pal.color(stops[stops.len() - 1].1)
 }
 
-/// A forecast older than this is drawn hatched.
-pub const STALE_AFTER_HOURS: i64 = 18;
+/// A forecast older than this is drawn hatched and badged stale.
+pub const STALE_AFTER_HOURS: i64 = 12;
 
 /// Pennants (50 kn), full barbs (10 kn) and half barbs (5 kn) for a wind
 /// speed, rounded to the nearest 5 knots.

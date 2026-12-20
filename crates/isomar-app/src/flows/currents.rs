@@ -134,7 +134,10 @@ async fn futures_lite_select<T>(work: impl std::future::Future<Output = T>, watc
 
 /// The currents of a passage over `area` until `until`, fetched in `job` unless loaded already, when
 /// routes use currents and Copernicus is switched on.
-pub async fn ensure(app: &Rc<AppState>, job: &JobHandle, area: Bounds, start: LatLon, dest: LatLon, until: DateTime<Utc>) {
+pub async fn ensure(app: &Rc<AppState>, job: &JobHandle, area: Bounds, start: LatLon, dest: LatLon, until: DateTime<Utc>, cached_only: bool) {
+    if cached_only {
+        return;
+    }
     let (on, fetch_on) = (app.weather.borrow().currents.route_with, app.settings.borrow().currents.fetch_copernicus);
     if !on || !fetch_on || app.weather.borrow().currents.store(CurrentSource::Demo).is_some() {
         return;

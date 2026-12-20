@@ -5,6 +5,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +24,7 @@ import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SegmentedButton
@@ -156,12 +159,25 @@ private fun GetWeatherSheet(area: WeatherArea) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Choice(items: List<String>, selected: Int, pick: (Int) -> Unit) {
     if (items.isEmpty()) return
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        items.forEachIndexed { i, label ->
-            SegmentedButton(selected = i == selected, onClick = { pick(i) }, shape = SegmentedButtonDefaults.itemShape(i, items.size)) { Text(label, maxLines = 1, fontSize = 13.sp) }
+    if (items.size <= 4) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            items.forEachIndexed { i, label ->
+                SegmentedButton(selected = i == selected, onClick = { pick(i) }, shape = SegmentedButtonDefaults.itemShape(i, items.size)) { Text(label, maxLines = 1, fontSize = 13.sp) }
+            }
+        }
+    } else {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items.forEachIndexed { i, label ->
+                FilterChip(selected = i == selected, onClick = { pick(i) }, label = { Text(label, maxLines = 1, fontSize = 13.sp) })
+            }
         }
     }
 }

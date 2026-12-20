@@ -8,6 +8,7 @@ pub mod coast;
 pub mod dem;
 pub mod emodnet;
 pub mod enc_index;
+pub mod gebco;
 pub mod grid;
 pub mod iso8211;
 pub mod naturalearth;

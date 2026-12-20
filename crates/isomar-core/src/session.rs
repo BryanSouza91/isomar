@@ -135,6 +135,28 @@ impl Session {
                 plans.insert(id, t);
             }
         }
+        // Backfill `source_route_id` for weather routes saved before Phase 1D.
+        let unlinked: Vec<i64> = plans.iter().filter(|(_, t)| t.source_route_id.is_none()).map(|(&id, _)| id).collect();
+        for wr_id in unlinked {
+            let Some(wr) = routes.iter().find(|r| r.id == wr_id) else { continue };
+            let stripped = wr.name.strip_prefix("Weather route: ").map(str::trim);
+            let matched = stripped
+                .and_then(|base| routes.iter().find(|sr| !plans.contains_key(&sr.id) && sr.name.eq_ignore_ascii_case(base)))
+                .or_else(|| {
+                    let (ws, we) = (wr.points.first()?.pos, wr.points.last()?.pos);
+                    routes.iter().find(|sr| {
+                        !plans.contains_key(&sr.id)
+                            && sr.points.first().is_some_and(|p| p.pos.distance_nm(&ws) <= 2.0)
+                            && sr.points.last().is_some_and(|p| p.pos.distance_nm(&we) <= 2.0)
+                    })
+                });
+            if let Some(sr) = matched {
+                if let Some(t) = plans.get_mut(&wr_id) {
+                    t.source_route_id = Some(sr.id);
+                }
+                let _ = store.set_plan_source(wr_id, sr.id);
+            }
+        }
         Ok(Session {
             store,
             waypoints,
@@ -216,7 +238,14 @@ impl Session {
 
     /// Keeps what a weather route was planned with, with the route.
     pub fn save_plan(&mut self, route_id: i64, plan: &RoutePlan) -> Result<(), rusqlite::Error> {
-        let times = plan.times();
+        self.save_plan_for(route_id, None, plan)
+    }
+
+    /// Keeps what a weather route was planned with, linked to `source_route_id` when known.
+    pub fn save_plan_for(&mut self, route_id: i64, source_route_id: Option<i64>, plan: &RoutePlan) -> Result<(), rusqlite::Error> {
+        let mut times = plan.times();
+        times.source_route_id = source_route_id.filter(|&id| id > 0 && id != route_id);
+        times.created_at = DateTime::from_timestamp(Utc::now().timestamp(), 0);
         self.store.save_plan(route_id, &plan.encode(), &times)?;
         self.plans.insert(route_id, times);
         Ok(())
@@ -233,6 +262,11 @@ impl Session {
     pub fn delete_route(&mut self, id: i64) -> Result<(), rusqlite::Error> {
         self.store.delete_route(id)?;
         self.plans.remove(&id);
+        for t in self.plans.values_mut() {
+            if t.source_route_id == Some(id) {
+                t.source_route_id = None;
+            }
+        }
         self.routes.retain(|r| r.id != id);
         if self.active.as_ref().is_some_and(|a| a.route.id == id) {
             self.stop_navigation();
@@ -279,6 +313,32 @@ impl Session {
     pub fn stop_navigation(&mut self) {
         self.active = None;
         self.nav = None;
+    }
+
+    // Routing run history
+
+    pub fn save_routing_run(
+        &self,
+        source_route_id: i64,
+        kind: &str,
+        data: &crate::routing::history::RoutingRunData,
+    ) -> Result<i64, rusqlite::Error> {
+        self.store.save_routing_run(source_route_id, kind, data, crate::routing::history::MAX_RUNS_PER_ROUTE)
+    }
+
+    pub fn routing_runs(&self, source_route_id: i64) -> Result<Vec<crate::routing::history::RoutingRunHeader>, rusqlite::Error> {
+        self.store.routing_runs(source_route_id)
+    }
+
+    pub fn routing_run(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(crate::routing::history::RoutingRunHeader, crate::routing::history::RoutingRunData)>, rusqlite::Error> {
+        self.store.routing_run(run_id)
+    }
+
+    pub fn delete_routing_run(&self, run_id: i64) -> Result<bool, rusqlite::Error> {
+        self.store.delete_routing_run(run_id)
     }
 
     // Anchor
@@ -969,11 +1029,54 @@ mod tests {
         let plan = RoutePlan::new(t0(), LatLon::new(48.0, -3.8), true, vec![node(-4.0, 0), node(-3.8, 4)], points.clone(), &WeatherStore::new());
         s.save_plan(r.id, &plan).unwrap();
         assert!(s.plan(r.id).is_some_and(|p| p.matches(&points)));
-        assert_eq!(s.plans.get(&r.id), Some(&plan.times()), "its times are kept beside it");
-        assert_eq!(s.store.plan_times().unwrap(), vec![(r.id, Some(plan.times()))]);
+        let stored = s.plans.get(&r.id).unwrap();
+        assert_eq!((stored.depart, stored.end, stored.arrives, stored.source_route_id), (plan.times().depart, plan.times().end, plan.times().arrives, None));
+        assert!(stored.created_at.is_some());
+        assert_eq!(s.store.plan_times().unwrap(), vec![(r.id, Some(*stored))]);
         assert!(s.store.plan_ids().unwrap().contains(&r.id), "it is in the database, not only in memory");
         s.delete_route(r.id).unwrap();
         assert!(s.plan(r.id).is_none() && s.store.plan_ids().unwrap().is_empty(), "the plan goes with the route");
+    }
+
+    #[test]
+    fn saved_weather_route_links_to_source_and_clears_when_source_deleted() {
+        use crate::routing::isochrone::Node;
+        use crate::weather::store::WeatherStore;
+        let mut s = session();
+        let src = s.save_route(&route_east()).unwrap();
+        let wr = s.save_route(&Route::new("Weather route: east")).unwrap();
+        let node = |lon: f64, h: i64| Node { pos: LatLon::new(48.0, lon), time: t0() + Duration::hours(h), cog: 90.0, sog_kn: 5.0, heading: 90.0, tws_kn: 12.0, twd: 0.0, motoring: false, current: (0.0, 0.0) };
+        let plan = RoutePlan::new(t0(), LatLon::new(48.0, -3.8), true, vec![node(-4.0, 0), node(-3.8, 4)], vec![], &WeatherStore::new());
+        s.save_plan_for(wr.id, Some(src.id), &plan).unwrap();
+        assert_eq!(s.plans.get(&wr.id).unwrap().source_route_id, Some(src.id));
+        s.delete_route(src.id).unwrap();
+        assert_eq!(s.plans.get(&wr.id).unwrap().source_route_id, None, "in-memory link cleared");
+        let reloaded = Session::new(s.store).unwrap();
+        assert_eq!(reloaded.plans.get(&wr.id).unwrap().source_route_id, None, "SQLite ON DELETE SET NULL preserved saved weather route");
+    }
+
+    #[test]
+    fn legacy_unlinked_weather_routes_backfill_source_route_id_on_open() {
+        use crate::routing::isochrone::Node;
+        use crate::weather::store::WeatherStore;
+        let mut s = session();
+        let src = s.save_route(&route_east()).unwrap();
+        let mut wr_by_name = Route::new(format!("Weather route: {}", src.name));
+        wr_by_name.points.push(RoutePoint::new("W01", LatLon::new(40.0, -10.0)));
+        wr_by_name.points.push(RoutePoint::new("W02", LatLon::new(41.0, -10.0)));
+        let wr1 = s.save_route(&wr_by_name).unwrap();
+        let mut wr_by_coords = Route::new("Renamed weather route");
+        wr_by_coords.points = src.points.clone();
+        let wr2 = s.save_route(&wr_by_coords).unwrap();
+        let node = |lon: f64, h: i64| Node { pos: LatLon::new(48.0, lon), time: t0() + Duration::hours(h), cog: 90.0, sog_kn: 5.0, heading: 90.0, tws_kn: 12.0, twd: 0.0, motoring: false, current: (0.0, 0.0) };
+        let plan = RoutePlan::new(t0(), LatLon::new(48.0, -3.8), true, vec![node(-4.0, 0), node(-3.8, 4)], vec![], &WeatherStore::new());
+        s.save_plan(wr1.id, &plan).unwrap();
+        s.save_plan(wr2.id, &plan).unwrap();
+        assert_eq!(s.plans.get(&wr1.id).unwrap().source_route_id, None);
+        assert_eq!(s.plans.get(&wr2.id).unwrap().source_route_id, None);
+        let reloaded = Session::new(s.store).unwrap();
+        assert_eq!(reloaded.plans.get(&wr1.id).unwrap().source_route_id, Some(src.id), "matched by Weather route: prefix");
+        assert_eq!(reloaded.plans.get(&wr2.id).unwrap().source_route_id, Some(src.id), "matched by start/end coordinates");
     }
 
     #[test]
@@ -985,10 +1088,10 @@ mod tests {
         let node = |lon: f64, h: i64| Node { pos: LatLon::new(48.0, lon), time: t0() + Duration::hours(h), cog: 90.0, sog_kn: 5.0, heading: 90.0, tws_kn: 12.0, twd: 0.0, motoring: false, current: (0.0, 0.0) };
         let plan = RoutePlan::new(t0(), LatLon::new(48.0, -3.8), false, vec![node(-4.0, 0), node(-3.9, 7)], vec![], &WeatherStore::new());
         s.save_plan(r.id, &plan).unwrap();
-        s.store.conn.execute("UPDATE route_plans SET depart=NULL, arrive=NULL, arrives=NULL", []).unwrap();
+        s.store.conn.execute("UPDATE route_plans SET depart=NULL, arrive=NULL, arrives=NULL, created_at=NULL", []).unwrap();
         assert_eq!(s.store.plan_times().unwrap(), vec![(r.id, None)]);
         let s = Session::new(s.store).unwrap();
-        let want = PlanTimes { depart: t0(), end: t0() + Duration::hours(7), arrives: false };
+        let want = PlanTimes { depart: t0(), end: t0() + Duration::hours(7), arrives: false, source_route_id: None, created_at: None };
         assert_eq!(s.plans.get(&r.id), Some(&want), "read from the plan itself");
         assert_eq!(s.store.plan_times().unwrap(), vec![(r.id, Some(want))], "and written back");
     }

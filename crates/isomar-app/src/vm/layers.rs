@@ -90,7 +90,7 @@ pub fn downloads() -> Vec<Download> {
         Download { id: crate::tiles::LAND_LAYER.into(), detail: describe(std::slice::from_ref(&tiles)) },
         Download { id: crate::tiles::MARKS_LAYER.into(), detail: vec![Chip::plain(gettext("Shares the coastline download"))] },
         Download { id: crate::dem::LAYER.into(), detail: describe(&[crate::dem::cache_dir()]) },
-        Download { id: crate::emodnet::LAYER.into(), detail: describe(&[crate::emodnet::dir()]) },
+        Download { id: crate::emodnet::LAYER.into(), detail: describe(&[crate::emodnet::dir(), crate::emodnet::gebco_dir()]) },
         Download { id: crate::places::LAYER.into(), detail: describe(&[crate::places::cache_dir()]) },
     ]
 }

@@ -39,7 +39,7 @@ pub fn toggleable_layers() -> [(&'static str, String); 15] {
         (crate::tiles::LAND_LAYER, gettext("Download coastline (OpenStreetMap)")),
         (crate::tiles::MARKS_LAYER, gettext("Download seamarks (OpenStreetMap)")),
         (crate::places::LAYER, gettext("Place names and town outlines (OpenStreetMap)")),
-        (crate::emodnet::LAYER, gettext("Download depths (EMODnet, saved locally)")),
+        (crate::emodnet::LAYER, gettext("Download depths (EMODnet & GEBCO, saved locally)")),
         (crate::dem::LAYER, gettext("Relief: hillshade and contours (terrain tiles)")),
         ("nav", gettext("Routes, waypoints and tracks")),
         ("weather", gettext("Weather")),

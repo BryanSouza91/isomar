@@ -29,14 +29,18 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             let id = i(args, "id");
             let s = app.session.borrow();
             let Some(r) = s.routes.iter().find(|r| r.id == id) else { return Some(Value::Null) };
+            let st = app.settings.borrow();
+            let sources = if st.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { st.routing_sources.clone() };
             json!({
                 "from": r.points.first().map(|p| p.name.clone()).unwrap_or_default(),
                 "to": r.points.last().map(|p| p.name.clone()).unwrap_or_default(),
                 "departure": r.departure.unwrap_or_else(Utc::now).with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
                 "boat": { "performance_pct": flows::routing::default_performance(app), "use_engine": false, "motor_kn": 5.0, "max_wind_kn": 35.0 },
                 "model": app.weather.borrow().source.id(),
-                "models": app.settings.borrow().routing_sources.iter().map(|m| m.id()).collect::<Vec<_>>(),
+                "models": st.routing_sources.iter().map(|m| m.id()).collect::<Vec<_>>(),
                 "currents": flows::routing::currents_choice(app, &r.points.iter().map(|p| p.pos).collect::<Vec<_>>()),
+                "cached_only": st.routing_cached_only,
+                "cached_summary": flows::routing::cached_weather_summary(app, &sources),
             })
         }
         "route_compute" if flows::routing::is_weather_route(app, i(args, "id")) => error(gettext("This route was made by weather routing: route the route it came from instead.")),
@@ -45,7 +49,8 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                 if let Some(on) = args.get("currents").and_then(|v| v.as_bool()) {
                     flows::routing::set_route_with(app, on);
                 }
-                let (app, req) = (app.clone(), flows::routing::RouteRequest { route_id: i(args, "id"), depart, boat: boat_of(args), sources: models_of(app, args) });
+                let cached_only = args.get("cached_only").and_then(|v| v.as_bool()).unwrap_or_else(|| app.settings.borrow().routing_cached_only);
+                let (app, req) = (app.clone(), flows::routing::RouteRequest { route_id: i(args, "id"), depart, boat: boat_of(args), sources: models_of(app, args), cached_only });
                 spawn(async move {
                     flows::routing::run(&app, req).await;
                 });
@@ -68,6 +73,18 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
         "router_discard" => {
             vm::router::discard(app);
             json!({})
+        }
+        "router_export_gpx" => {
+            let path = s(args, "path");
+            if path.is_empty() {
+                error(gettext("No destination file was given."))
+            } else {
+                let alt = args.get("i").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                match crate::router::export_preview_gpx(app, alt, std::path::Path::new(&path)) {
+                    Ok(count) => json!({ "waypoints": count }),
+                    Err(e) => error(e),
+                }
+            }
         }
         // The plan a weather route was made from: its statistics, and playing it back.
         "route_plan_stats" => match vm::plan::stats(app, i(args, "id")) {
@@ -94,6 +111,25 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             Some((heads, sections)) => json!({ "heads": heads, "sections": sections }),
             None => Value::Null,
         },
+        "route_history" => serde_json::to_value(vm::router::history_list(app, i(args, "id"))).unwrap_or(Value::Null),
+        "route_history_open" => json!({ "ok": crate::router::open_history(app, i(args, "run_id")) }),
+        "route_history_compare" => {
+            let run_ids: Vec<i64> = args
+                .get("run_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            let route_id = args.get("id").and_then(|v| v.as_i64());
+            match vm::router::history_compare(app, route_id, &run_ids) {
+                Some((heads, sections)) => json!({ "heads": heads, "sections": sections }),
+                None => Value::Null,
+            }
+        }
+        "route_history_delete" => {
+            let ok = app.session.borrow().delete_routing_run(i(args, "run_id")).unwrap_or(false);
+            app.refresh();
+            json!({ "ok": ok })
+        }
         "auto_defaults" => {
             let st = app.settings.borrow();
             json!({ "safety_depth": st.safety_depth, "clearance_nm": st.auto_clearance_nm, "offline": crate::debug::offline() })

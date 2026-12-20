@@ -40,7 +40,7 @@ pub struct Window {
     pub underway: bool,
     pub offline: bool,
     pub recording: bool,
-    /// The machine should not sleep: data is arriving or an anchor watch is set.
+    /// The machine should not sleep: data is arriving, an anchor watch is set or a background job is running.
     pub keep_awake: bool,
     /// Something must go on with the app out of sight (a phone's background): an anchor watch, a route
     /// being followed or a track being recorded.
@@ -123,15 +123,17 @@ pub fn window(app: &AppState) -> Window {
     let (link, words) = link(app);
     let speed = crate::host::subtitle(app);
     let subtitle = speed.into_iter().chain(words).collect();
+    let jobs = app.jobs.snapshot();
+    let keep_awake = link != Link::None || app.session.borrow().anchor.is_some() || !jobs.is_empty();
     Window {
         title: gettext("Isomar"),
         subtitle,
         link,
-        jobs: app.jobs.snapshot(),
+        jobs,
         underway: app.canvas.underway(),
         offline: crate::debug::offline(),
         recording: app.session.borrow().is_recording(),
-        keep_awake: link != Link::None || app.session.borrow().anchor.is_some(),
+        keep_awake,
         following: app.canvas.following(),
         watching: {
             let s = app.session.borrow();
@@ -161,8 +163,11 @@ mod tests {
         let app = app();
         let w = window(&app);
         assert_eq!((w.link, plain(&w.subtitle).as_str()), (Link::None, "No data source"));
+        assert!(!w.keep_awake);
         let _job = app.jobs.start("weather", "Downloading weather", None);
-        assert_eq!(window(&app).jobs.len(), 1);
+        let w = window(&app);
+        assert_eq!(w.jobs.len(), 1);
+        assert!(w.keep_awake);
     }
 
     #[test]

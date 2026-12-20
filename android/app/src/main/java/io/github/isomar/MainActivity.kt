@@ -56,6 +56,10 @@ class MainActivity : ComponentActivity() {
         Model.sound = Alerting::play
         Model.openUrl = { url -> runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
         Model.pickFile = ::pick
+        Model.isMeteredNetwork = {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            cm?.isActiveNetworkMetered == true
+        }
         Model.saveAs = { name, write -> pendingWrite = write; saveFile.launch(name) }
         Alerting.keepScreenOn = { on ->
             if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -143,6 +147,10 @@ class MainActivity : ComponentActivity() {
                 val parts = kind.split(':', limit = 3)
                 val id = parts.getOrNull(1)?.toLongOrNull() ?: return
                 Model.saveAs((parts.getOrNull(2)?.ifEmpty { null } ?: "route") + ".gpx") { path -> Model.send("gpx_export", Model.args("id" to id, "path" to path)) }
+            }
+            kind.startsWith("router-gpx:") -> {
+                val i = kind.removePrefix("router-gpx:").toIntOrNull() ?: 0
+                Model.saveAs("routed.gpx") { path -> Model.send("router_export_gpx", Model.args("i" to i, "path" to path)) }
             }
         }
     }

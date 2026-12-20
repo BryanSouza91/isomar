@@ -77,9 +77,15 @@ fn forecast_rows(app: &Rc<AppState>, rows: &Rows) -> (Rc<dyn Fn() -> Vec<Source>
                     Some((run, (_, end))) => {
                         let end = end.with_timezone(&Local).format("%a %d %b %H:%M").to_string();
                         row.set_subtitle(&gettext_f("Run {run}, until {end}", &[("run", &run.format("%H UTC").to_string()), ("end", &end)]));
-                        badge.set_label(&gettext_f("{h} h old", &[("h", &(Utc::now() - run).num_hours().max(0).to_string())]));
+                        let h = (Utc::now() - run).num_hours().max(0);
                         let stale = w.store_of(*src).and_then(isomar_app::weather::layer::forecast_age).is_some_and(|a| a > chrono::Duration::hours(isomar_app::weather::layer::STALE_AFTER_HOURS));
-                        if stale { badge.remove_css_class("fresh") } else { badge.add_css_class("fresh") }
+                        if stale {
+                            badge.set_label(&gettext_f("Stale · {h}h old", &[("h", &h.to_string())]));
+                            badge.remove_css_class("fresh");
+                        } else {
+                            badge.set_label(&gettext_f("{h}h old", &[("h", &h.to_string())]));
+                            badge.add_css_class("fresh");
+                        }
                         badge.set_visible(true);
                     }
                     None => {
@@ -380,9 +386,47 @@ pub struct RoutingPage {
     again: Cell<bool>,
     /// Brings the forecast row up to date.
     forecast_status: Rc<dyn Fn()>,
+    /// Cached routing run history widgets.
+    history_group: adw::PreferencesGroup,
+    history_list: gtk::ListBox,
+    history_compare: gtk::Button,
 }
 
 impl RoutingPage {
+    fn refresh_history(&self, app: &AppState) {
+        let rows = isomar_app::vm::router::history_list(app, self.route_id);
+        self.history_group.set_visible(!rows.is_empty());
+        self.history_compare.set_visible(rows.len() >= 2);
+        while let Some(child) = self.history_list.first_child() {
+            self.history_list.remove(&child);
+        }
+        for h in rows {
+            let title = format!("{} · {}", h.depart, h.models);
+            let subtitle = format!("{} · {} · saved {}", h.summary, h.kind, h.created);
+            let row = adw::ActionRow::builder().title(title).subtitle(subtitle).subtitle_lines(2).activatable(true).build();
+            let app_open = self.app.clone();
+            let id = h.id;
+            row.connect_activated(move |_| {
+                if let Some(a) = app_open.upgrade() {
+                    isomar_app::router::open_history(&a, id);
+                }
+            });
+            let del = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text(gettext("Delete run"))
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let app_del = self.app.clone();
+            del.connect_clicked(move |_| {
+                if let Some(a) = app_del.upgrade() {
+                    isomar_app::api::call(&a, "route_history_delete", &serde_json::json!({ "run_id": id }));
+                }
+            });
+            row.add_suffix(&del);
+            self.history_list.append(&row);
+        }
+    }
     /// Shows the active polar, and its performance, once another one is made active.
     fn follow_polar(&self, app: &AppState) {
         if *self.polar_id.borrow() == app.settings.borrow().polar {
@@ -480,6 +524,7 @@ pub fn update(app: &AppState) {
     let Some(page) = SHOWN.with(|s| s.borrow().upgrade()) else { return };
     page.follow_polar(app);
     (page.forecast_status)();
+    page.refresh_history(app);
     let ours = app.departures.borrow().as_ref().is_some_and(|d| d.source.id == page.route_id);
     page.update(if ours { isomar_app::vm::departures::departures(app) } else { None }.as_ref());
 }
@@ -515,6 +560,20 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
     let step_now = steps[STEPS_H.iter().position(|h| *h == prefs.step_hours).unwrap_or(1)].clone();
     let step = rows.combo(&gettext("Try a departure"), &steps, Some(&step_now));
     let (models, forecast_status) = forecast_rows(app, &rows);
+    let cached_sources = {
+        let s = app.settings.borrow();
+        if s.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { s.routing_sources.clone() }
+    };
+    let cached_summary = isomar_app::flows::routing::cached_weather_summary(app, &cached_sources);
+    let cached_only = rows.switch(&gettext("Use cached weather only"), &cached_summary, app.settings.borrow().routing_cached_only);
+    {
+        let app = Rc::downgrade(app);
+        cached_only.connect_active_notify(move |row| {
+            let Some(app) = app.upgrade() else { return };
+            app.settings.borrow_mut().routing_cached_only = row.is_active();
+            app.apply_settings();
+        });
+    }
     // Currents: one switch for every model, with what covers the passage.
     rows.group(&gettext("Currents"));
     let points: Vec<_> = r.points.iter().map(|p| p.pos).collect();
@@ -544,7 +603,7 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
 
     // The results of a best-departure search.
     let results = adw::PreferencesGroup::builder().title(gettext("Best departures")).visible(false).build();
-    let compare = gtk::Button::builder().label(gettext("Compare")).tooltip_text(gettext("Compare the statistics of the best three and the selected departure")).css_classes(["flat"]).valign(gtk::Align::Center).build();
+    let compare = gtk::Button::builder().label(gettext("Compare")).tooltip_text(gettext("Compare the statistics of the best six and the selected departure")).css_classes(["flat"]).valign(gtk::Align::Center).build();
     results.set_header_suffix(Some(&compare));
     let summary = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim-label"]).margin_bottom(6).build();
     results.add(&summary);
@@ -553,6 +612,25 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
     let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::Single).build();
     results.add(&list);
     content.append(&results);
+
+    // Recent cached runs from SQLite (`routing_runs`).
+    let history_group = adw::PreferencesGroup::builder().title(gettext("Recent runs")).visible(false).build();
+    let history_compare = gtk::Button::builder().label(gettext("Compare")).css_classes(["flat"]).valign(gtk::Align::Center).visible(false).build();
+    history_group.set_header_suffix(Some(&history_compare));
+    let history_list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
+    history_group.add(&history_list);
+    content.append(&history_group);
+    {
+        let app = Rc::downgrade(app);
+        history_compare.connect_clicked(move |_| {
+            if let Some(a) = app.upgrade()
+                && let Some((heads, sections)) = isomar_app::vm::router::history_compare(&a, Some(route_id), &[])
+            {
+                let heads: Vec<String> = heads.iter().map(|h| format!("<b>{}</b>", gtk::glib::markup_escape_text(h))).collect();
+                crate::ui::routing_stats::show_sections(&gettext("Compare cached runs"), &heads, &sections);
+            }
+        });
+    }
 
     let scroller = super::scrolled(&content);
     let page = Rc::new(RoutingPage {
@@ -572,6 +650,9 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
         previewing: Cell::new(false),
         again: Cell::new(false),
         forecast_status,
+        history_group,
+        history_list,
+        history_compare,
     });
     {
         let shown = page.shown.clone();
@@ -671,8 +752,9 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
                 Mode::Fixed => {
                     let Some(depart) = leave.get() else { return };
                     let sources = remember_models(&app, models());
+                    let cached_only = cached_only.is_active();
                     spawn(async move {
-                        isomar_app::flows::routing::run(&app, RouteRequest { route_id, depart, boat, sources }).await;
+                        isomar_app::flows::routing::run(&app, RouteRequest { route_id, depart, boat, sources, cached_only }).await;
                         drop(busy);
                     });
                 }
@@ -680,8 +762,9 @@ pub fn page(app: &Rc<AppState>, route_id: i64, mode: Option<Mode>) -> Option<adw
                     let Some(earliest) = earliest.get() else { return };
                     let prefs = WindowPrefs { weights: weights.get(), days: days.value(), step_hours: STEPS_H[(step.selected() as usize).min(STEPS_H.len() - 1)], cautious: rank.selected() == 1 };
                     let sources = remember_models(&app, models());
+                    let cached_only = cached_only.is_active();
                     spawn(async move {
-                        isomar_app::flows::departures::run(&app, WindowRequest { route_id, earliest, prefs, boat, sources }).await;
+                        isomar_app::flows::departures::run(&app, WindowRequest { route_id, earliest, prefs, boat, sources, cached_only }).await;
                         drop(busy);
                     });
                 }

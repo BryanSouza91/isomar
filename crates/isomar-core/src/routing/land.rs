@@ -166,6 +166,47 @@ impl RasterLand {
         }
     }
 
+    /// Marks cells shallower than `safety_depth_m` as blocked using `grids`.
+    /// Grids are checked finest-first so higher-resolution local/EMODnet data
+    /// takes precedence over coarser global GEBCO data. Unknown (`NaN`) depths
+    /// remain passable.
+    pub fn mask_shallows(&mut self, grids: &[Arc<crate::chart::grid::Grid>], safety_depth_m: f64) {
+        if grids.is_empty() || !(safety_depth_m.is_finite() && safety_depth_m > 0.0) {
+            return;
+        }
+        let mut active: Vec<&crate::chart::grid::Grid> = grids
+            .iter()
+            .map(|g| g.as_ref())
+            .filter(|g| g.bounds().intersects(&self.bounds))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        active.sort_by(|a, b| a.dx.total_cmp(&b.dx));
+        let limit = -(safety_depth_m as f32);
+        let mut changed = false;
+        for r in 0..self.rows {
+            let lat = self.bounds.min_lat + (r as f64 + 0.5) * self.res;
+            for c in 0..self.cols {
+                let idx = r * self.cols + c;
+                if self.cells[idx] {
+                    continue;
+                }
+                let lon = self.bounds.min_lon + (c as f64 + 0.5) * self.res;
+                let elev = active.iter().find_map(|g| g.sample(lon, lat));
+                if let Some(e) = elev
+                    && e > limit
+                {
+                    self.cells[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.summarise();
+        }
+    }
+
     /// The column and row of `p`, which may be outside the mask.
     fn col_row(&self, p: &LatLon) -> (i64, i64) {
         (floor_i64((p.lon - self.bounds.min_lon) / self.res), floor_i64((p.lat - self.bounds.min_lat) / self.res))
@@ -557,5 +598,57 @@ mod tests {
         // Polygons outside the box are ignored.
         let far = Polygon { rings: vec![vec![[10.0, 10.0], [11.0, 10.0], [11.0, 11.0], [10.0, 10.0]]] };
         assert_eq!(RasterLand::from_polygons(bounds(), 0.1, &[far], 0).land_fraction(), 0.0);
+    }
+
+    #[test]
+    fn mask_shallows_blocks_shoals_leaves_deep_and_unknown_and_prefers_finer_grid() {
+        use crate::chart::grid::Grid;
+        let b = Bounds { min_lon: 0.0, min_lat: 0.0, max_lon: 2.0, max_lat: 2.0 };
+        // Coarse 2x2 grid covering [0,2]x[0,2]: entire western half is a -2 m shoal, eastern half is -30 m deep.
+        let coarse = Arc::new(Grid {
+            ncols: 2,
+            nrows: 2,
+            xll: 0.0,
+            yll: 0.0,
+            dx: 1.0,
+            dy: 1.0,
+            data: vec![-2.0, -10.0, -2.0, -10.0],
+        });
+        let mut l5 = RasterLand::from_polygons(b, 0.25, &[], 0);
+        l5.mask_shallows(std::slice::from_ref(&coarse), 5.0);
+        assert!(l5.is_land(&LatLon::new(1.3, 0.6)), "shoal (-2 m) blocked at 5 m safety depth");
+        assert!(!l5.is_land(&LatLon::new(1.3, 1.4)), "deep water (-30 m) stays open");
+
+        // Unknown (NaN) depth grid stays passable.
+        let unknown = Arc::new(Grid {
+            ncols: 2,
+            nrows: 2,
+            xll: 0.0,
+            yll: 0.0,
+            dx: 1.0,
+            dy: 1.0,
+            data: vec![f32::NAN; 4],
+        });
+        let mut lu = RasterLand::from_polygons(b, 0.25, &[], 0);
+        lu.mask_shallows(&[unknown], 5.0);
+        assert!(!lu.is_land(&LatLon::new(1.0, 1.0)), "unknown (NaN) stays open");
+
+        let mut l1 = RasterLand::from_polygons(b, 0.25, &[], 0);
+        l1.mask_shallows(std::slice::from_ref(&coarse), 1.0);
+        assert!(!l1.is_land(&LatLon::new(1.3, 0.6)), "shoal (-2 m) is passable at 1 m safety depth");
+
+        // Finer grid marking a -20 m channel over the coarse shoal overrides the coarse grid.
+        let fine = Arc::new(Grid {
+            ncols: 2,
+            nrows: 2,
+            xll: 0.3,
+            yll: 1.0,
+            dx: 0.3,
+            dy: 0.3,
+            data: vec![-20.0; 4],
+        });
+        let mut lf = RasterLand::from_polygons(b, 0.25, &[], 0);
+        lf.mask_shallows(&[coarse, fine], 5.0);
+        assert!(!lf.is_land(&LatLon::new(1.3, 0.6)), "finer grid deep channel overrides coarse shoal");
     }
 }

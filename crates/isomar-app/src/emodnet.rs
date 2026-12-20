@@ -11,7 +11,9 @@ use super::app::AppState;
 use super::data::Status;
 use super::layers::bathy::{DepthGrid, DepthLayer};
 use crate::platform::{bg, spawn};
-use crate::core::chart::emodnet::{TileKey, load, tiles_for};
+use crate::core::chart::emodnet::TileKey;
+use crate::core::chart::gebco;
+use crate::core::chart::grid::Grid;
 use crate::core::chart::vtile::TileError;
 use crate::core::datadir;
 use crate::i18n::{gettext, gettext_f};
@@ -29,7 +31,7 @@ const WORKERS: usize = 3;
 /// Most tiles one view can ask for.
 const MAX_TILES: usize = 24;
 /// Below this zoom a view spans too many tiles to be worth fetching.
-const MIN_ZOOM: f64 = 9.0;
+const MIN_ZOOM: f64 = 7.5;
 /// Tiles held in memory before those far from the view are let go.
 const MAX_RESIDENT: usize = 80;
 /// Wait for the view to settle before asking for tiles.
@@ -39,17 +41,32 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// A tile that failed for want of a connection is tried again this soon.
 const RETRY_OFFLINE: Duration = Duration::from_secs(15);
 
-/// Where the tiles are kept. Not the cache folder: this is data the user asked
-/// to have saved, and it is not scanned for grids at start.
+/// Where EMODnet tiles are kept. Not the cache folder: this is data the user
+/// asked to have saved, and it is not scanned for grids at start.
 pub fn dir() -> PathBuf {
     datadir::user_data_dir().join("depth-tiles").join("emodnet")
+}
+
+/// Where global GEBCO/NCEI bathymetry tiles are kept.
+pub fn gebco_dir() -> PathBuf {
+    datadir::user_data_dir().join("depth-tiles").join("gebco")
+}
+
+/// True if either an EMODnet or GEBCO/NCEI tile file is already saved on disk.
+pub fn tile_cached(key: &TileKey) -> bool {
+    key.file(&dir()).exists() || key.file(&gebco_dir()).exists()
+}
+
+/// Loads the best available bathymetry tile for `key` (EMODnet preferred inside
+/// its coverage, global GEBCO/NCEI fallback everywhere else).
+pub fn load_tile(key: &TileKey, download: bool) -> Result<Option<Grid>, TileError> {
+    gebco::load_best(&dir(), &gebco_dir(), key, download)
 }
 
 struct Controller {
     app: Weak<AppState>,
     depth: Rc<DepthLayer>,
     status: Status,
-    dir: PathBuf,
     settle: crate::platform::Settle,
     queue: RefCell<VecDeque<TileKey>>,
     in_flight: RefCell<HashSet<TileKey>>,
@@ -67,7 +84,6 @@ pub fn install(app: &Rc<AppState>, depth: Rc<DepthLayer>, status: Status) {
         app: Rc::downgrade(app),
         depth,
         status,
-        dir: dir(),
         settle: Default::default(),
         queue: RefCell::new(VecDeque::new()),
         in_flight: RefCell::new(HashSet::new()),
@@ -121,7 +137,7 @@ impl Controller {
         }
         let keys: VecDeque<TileKey> = {
             let (failed, flying) = (self.failed.borrow(), self.in_flight.borrow());
-            tiles_for(&view, MAX_TILES)
+            gebco::tiles_for(&view, MAX_TILES)
                 .into_iter()
                 .filter(|k| self.needs(k) && !flying.contains(k))
                 .filter(|k| failed.get(k).is_none_or(|at| *at <= Instant::now()))
@@ -148,8 +164,8 @@ impl Controller {
                 continue;
             }
             self.in_flight.borrow_mut().insert(key);
-            let (dir, download) = (self.dir.clone(), !crate::debug::offline());
-            let res = bg(move || load(&dir, &key, download).map(|g| g.map(|g| DepthGrid::for_tile(g, key)))).await;
+            let download = !crate::debug::offline();
+            let res = bg(move || load_tile(&key, download).map(|g| g.map(|g| DepthGrid::for_tile(g, key)))).await;
             self.in_flight.borrow_mut().remove(&key);
             match res {
                 Ok(Some(grid)) => self.depth.add_grid(grid),

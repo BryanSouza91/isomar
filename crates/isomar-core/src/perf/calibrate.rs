@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn finds_the_faults_put_in() {
-        let c = Config { hours: 200.0, awa_offset: 3.0, angle_error: [4.0, -3.0], speedo_factor: 0.93, current_kn: 1.5, ..Default::default() };
+        let c = Config { hours: 200.0, awa_offset: 3.0, angle_error: [4.0, -3.0], speedo_factor: 0.93, current_kn: 1.5, seed: 42, ..Default::default() };
         let log = synth::log(&c);
         let cal = estimate(&log, c.start);
         let o = cal.awa_offset.unwrap();

@@ -170,6 +170,9 @@ pub enum Fetch {
     /// field, with `_offset` and `_length`). The surface fields named in `params` are read by byte
     /// range and cropped to `crop` before they are cached.
     Ranges { index: String, params: Vec<&'static str>, crop: Area },
+    /// Whole-globe NOAA GRIB2 file with a colon-delimited `.idx` file on AWS S3.
+    /// `selectors` are `(var, level)` pairs (e.g. `("UGRD", "10 m above ground")`).
+    NoaaIdx { index: String, selectors: Vec<(&'static str, &'static str)>, crop: Area },
     /// Whole files, one a field (bz2-compressed when the name says so), cropped to `crop` before they
     /// are cached together as the job's file: DWD's open data.
     Files { urls: Vec<String>, crop: Area },
@@ -199,6 +202,8 @@ pub struct Job {
     pub params: Vec<Param>,
     pub valid: DateTime<Utc>,
     pub fetch: Fetch,
+    /// Optional mirror URL and fetch mode tried if the primary server fails or throttles.
+    pub fallback: Option<(String, Fetch)>,
     /// The ensemble member the file is of: 0 the control run, then the perturbed ones.
     pub member: Option<u8>,
 }
@@ -329,6 +334,11 @@ fn gfs_job(run: DateTime<Utc>, fhour: u32, groups: &[Group], area: &Area) -> Opt
     q.push('&');
     q.push_str(&area_query(area));
     let (ni, nj) = area.grid_points(GFS_RES);
+    let selectors = noaa_idx_selectors(groups);
+    let s3_url = format!("{AWS_NOAA_GFS}/gfs.{date}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f{fhour:03}");
+    let fallback = (!selectors.is_empty()).then(|| {
+        (s3_url.clone(), Fetch::NoaaIdx { index: format!("{s3_url}.idx"), selectors, crop: *area })
+    });
     Some(Job {
         model: Model::Gfs,
         run,
@@ -339,6 +349,7 @@ fn gfs_job(run: DateTime<Utc>, fhour: u32, groups: &[Group], area: &Area) -> Opt
         params,
         valid: run + Duration::hours(fhour as i64),
         fetch: Fetch::Whole,
+        fallback,
         member: None,
     })
 }
@@ -363,6 +374,23 @@ fn ecmwf_field_bytes(source: Source, param: &str) -> u64 {
 const ECMWF_INDEX_BYTES: u64 = 40_000;
 
 const ECMWF: &str = "https://data.ecmwf.int/forecasts";
+const AWS_NOAA_GFS: &str = "https://noaa-gfs-bdp-pds.s3.amazonaws.com";
+const AWS_ECMWF: &str = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com";
+
+fn noaa_idx_selectors(groups: &[Group]) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    for g in groups {
+        match g {
+            Group::Wind => out.extend_from_slice(&[("UGRD", "10 m above ground"), ("VGRD", "10 m above ground")]),
+            Group::Gust => out.push(("GUST", "surface")),
+            Group::Pressure => out.push(("PRMSL", "mean sea level")),
+            Group::Temperature => out.push(("TMP", "2 m above ground")),
+            Group::Cloud => out.push(("TCDC", "entire atmosphere")),
+            Group::Waves | Group::Current => {}
+        }
+    }
+    out
+}
 
 /// The ECMWF fields (short names) and our parameters for the groups asked for, of the atmosphere
 /// or of the waves.
@@ -398,6 +426,7 @@ fn ecmwf_job(source: Source, run: DateTime<Utc>, fhour: u32, groups: &[Group], a
     };
     let stream = if waves { "wave" } else { "oper" };
     let base = format!("{ECMWF}/{}/{}z/{dir}/0p25/{stream}/{}0000-{fhour}h-{stream}-fc", run.format("%Y%m%d"), run.format("%H"), run.format("%Y%m%d%H"));
+    let s3_base = format!("{AWS_ECMWF}/{}/{}z/{dir}/0p25/{stream}/{}0000-{fhour}h-{stream}-fc", run.format("%Y%m%d"), run.format("%H"), run.format("%Y%m%d%H"));
     let key = format!("{} {} {} {} {}", names.join(","), area.south, area.west, area.north, area.east);
     Some(Job {
         model,
@@ -408,7 +437,8 @@ fn ecmwf_job(source: Source, run: DateTime<Utc>, fhour: u32, groups: &[Group], a
         url: format!("{base}.grib2"),
         params,
         valid: run + Duration::hours(fhour as i64),
-        fetch: Fetch::Ranges { index: format!("{base}.index"), params: names, crop: *area },
+        fetch: Fetch::Ranges { index: format!("{base}.index"), params: names.clone(), crop: *area },
+        fallback: Some((format!("{s3_base}.grib2"), Fetch::Ranges { index: format!("{s3_base}.index"), params: names, crop: *area })),
         member: None,
     })
 }
@@ -423,6 +453,7 @@ fn wave_job(run: DateTime<Utc>, fhour: u32, area: &Area) -> Job {
     q.push_str("&lev_surface=on&");
     q.push_str(&area_query(area));
     let (ni, nj) = area.grid_points(GFS_RES);
+    let s3_url = format!("{AWS_NOAA_GFS}/gfs.{date}/{hh}/wave/gridded/gfswave.t{hh}z.global.0p25.f{fhour:03}.grib2");
     Job {
         model: Model::GfsWave,
         run,
@@ -433,6 +464,14 @@ fn wave_job(run: DateTime<Utc>, fhour: u32, area: &Area) -> Job {
         params: vec![Param::WaveHeight, Param::WavePeriod, Param::WaveDir],
         valid: run + Duration::hours(fhour as i64),
         fetch: Fetch::Whole,
+        fallback: Some((
+            s3_url.clone(),
+            Fetch::NoaaIdx {
+                index: format!("{s3_url}.idx"),
+                selectors: vec![("HTSGW", "surface"), ("PERPW", "surface"), ("DIRPW", "surface")],
+                crop: *area,
+            },
+        )),
         member: None,
     }
 }
@@ -467,11 +506,11 @@ pub fn covers(store: &WeatherStore, req: &Request, now: DateTime<Utc>) -> bool {
     let last = hours_of(req.source, run, now, req.horizon_hours, req.step_hours).last().copied().unwrap_or(0);
     // A run one cycle older ends six hours earlier and is as good.
     let enough = run + Duration::hours(last as i64 - 6);
-    // One area holds all of it, not several that add up to it: a seam between
-    // two downloads has no data to sample across.
-    let wind = [Param::WindU, Param::WindV].iter().all(|p| store.reaches(*p, &want, enough));
+    // Check union coverage across loaded areas so overlapping chained-route downloads
+    // satisfy coverage without re-downloading.
+    let wind = [Param::WindU, Param::WindV].iter().all(|p| store.reaches_union(*p, &want, enough));
     // A group the model does not have cannot be waited for.
-    wind && req.groups.iter().filter(|g| matches!(g, Group::Gust | Group::Waves) && req.source.has(**g)).all(|g| store.reaches(g.params()[0], &want, enough))
+    wind && req.groups.iter().filter(|g| matches!(g, Group::Gust | Group::Waves) && req.source.has(**g)).all(|g| store.reaches_union(g.params()[0], &want, enough))
 }
 
 /// Plans a request against one run of its model.
@@ -534,6 +573,7 @@ fn plan_dwd(req: &Request, run: DateTime<Utc>, now: DateTime<Utc>) -> Plan {
                     params: fields.iter().map(|f| f.2).collect(),
                     valid: run + Duration::hours(h as i64),
                     fetch: Fetch::Files { urls, crop: area },
+                    fallback: None,
                     member: None,
                 }
             })
@@ -641,6 +681,7 @@ pub fn ensemble_plan(run: DateTime<Utc>, area: &Area, from: DateTime<Utc>, horiz
                 params: vec![Param::WindU, Param::WindV],
                 valid: run + Duration::hours(h as i64),
                 fetch: Fetch::Whole,
+                fallback: None,
                 member: Some(m),
             });
         }

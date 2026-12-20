@@ -16,6 +16,7 @@ import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 
@@ -40,7 +41,7 @@ object Alerting {
     /** The activity is in the foreground (between onStart and onStop). */
     var visible = false
     private var notified: Long? = null
-    private var watching = false
+    private var serviceKey: Triple<Boolean, Boolean, String?> = Triple(false, false, null)
 
     fun init(context: Context) {
         app = context.applicationContext
@@ -86,9 +87,13 @@ object Alerting {
 
     fun update(alerts: AlertsInfo, window: WindowInfo) {
         keepScreenOn(window.underway && Model.keepOnUnderway)
-        if (window.watching != watching) {
-            watching = window.watching
-            if (watching) WatchService.start(app) else WatchService.stop(app)
+        val needWatch = window.watching
+        val needSync = window.jobs.isNotEmpty()
+        val jobTitle = window.jobs.firstOrNull()?.title?.ifEmpty { null }
+        val key = Triple(needWatch, needSync, if (needSync) jobTitle else null)
+        if (key != serviceKey) {
+            serviceKey = key
+            if (needWatch || needSync) WatchService.start(app, needWatch, needSync, jobTitle) else WatchService.stop(app)
         }
         val alarm = alerts.alarm
         val sounding = alarm != null && !alarm.dim
@@ -171,9 +176,16 @@ class AlarmActions : android.content.BroadcastReceiver() {
 class WatchService : Service() {
     companion object {
         private const val NOTIFY_WATCH = 1
+        private const val EXTRA_WATCHING = "watching"
+        private const val EXTRA_SYNCING = "syncing"
+        private const val EXTRA_TITLE = "title"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
 
-        fun start(context: Context) {
+        fun start(context: Context, watching: Boolean, syncing: Boolean, title: String?) {
             val i = Intent(context, WatchService::class.java)
+                .putExtra(EXTRA_WATCHING, watching)
+                .putExtra(EXTRA_SYNCING, syncing)
+                .putExtra(EXTRA_TITLE, title)
             runCatching { context.startForegroundService(i) }
         }
 
@@ -182,20 +194,57 @@ class WatchService : Service() {
         }
     }
 
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val watching = intent?.getBooleanExtra(EXTRA_WATCHING, true) ?: true
+        val syncing = intent?.getBooleanExtra(EXTRA_SYNCING, false) ?: false
+        val title = intent?.getStringExtra(EXTRA_TITLE)?.ifEmpty { null }
+
+        val pm = getSystemService(PowerManager::class.java)
+        val lock = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "isomar:watch").apply {
+            setReferenceCounted(false)
+            wakeLock = this
+        }
+        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+
+        val (icon, contentTitle, contentText) = when {
+            watching && syncing -> Triple(android.R.drawable.ic_menu_mylocation, "Isomar is keeping watch", title ?: "Downloading in the background")
+            syncing -> Triple(android.R.drawable.stat_sys_download, title ?: "Isomar is working", "Continuing in the background")
+            else -> Triple(android.R.drawable.ic_menu_mylocation, "Isomar is keeping watch", "Alarms sound with the screen off")
+        }
+
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val n: Notification = NotificationCompat.Builder(this, Alerting.CHANNEL_WATCH)
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("Isomar is keeping watch")
-            .setContentText("Alarms sound with the screen off")
+            .setSmallIcon(icon)
+            .setContentTitle(contentTitle)
+            .setContentText(contentText)
             .setContentIntent(open)
             .setOngoing(true)
             .build()
-        val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+
+        val type = if (Build.VERSION.SDK_INT >= 29) {
+            val hasLoc = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            var t = 0
+            if (watching && hasLoc) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            if (syncing || (watching && !hasLoc)) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            t
+        } else 0
         val started = runCatching { ServiceCompat.startForeground(this, NOTIFY_WATCH, n, type) }.isSuccess
         if (!started) stopSelf()
-        return START_STICKY
+        return if (watching) START_STICKY else START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        super.onDestroy()
     }
 }

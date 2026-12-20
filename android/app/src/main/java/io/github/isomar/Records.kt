@@ -11,13 +11,27 @@ import kotlinx.serialization.Serializable
 
 @Serializable data class RouteRow(
     val id: Long = 0, val name: String = "", val detail: List<Chip> = emptyList(), val planned: List<Chip> = emptyList(),
+    val weather: Boolean = false, val sourceRouteId: Long? = null,
     val visible: Boolean = true, val active: Boolean = false,
+)
+@Serializable data class HistoryRow(
+    val id: Long = 0, val created: String = "", val createdTs: Long = 0, val kind: String = "",
+    val depart: String = "", val departTs: Long = 0,
+    val models: String = "", val polar: String = "", val summary: String = "", val arrives: Boolean = true,
+)
+@Serializable data class RouteGroup(
+    val route: RouteRow = RouteRow(),
+    val weatherRoutes: List<RouteRow> = emptyList(),
+    val runs: List<HistoryRow> = emptyList(),
+    val count: Int = 0,
 )
 @Serializable data class WaypointRow(val id: Long = 0, val name: String = "", val detail: String = "")
 @Serializable data class TrackRow(val id: Long = 0, val name: String = "", val detail: List<Chip> = emptyList(), val visible: Boolean = true)
 @Serializable data class FollowingRow(val name: String = "", val detail: List<Chip> = emptyList())
 @Serializable data class Passage(
     val routes: List<RouteRow> = emptyList(),
+    val routeGroups: List<RouteGroup> = emptyList(),
+    val sort: String = "recent",
     val waypoints: List<WaypointRow> = emptyList(),
     val tracks: List<TrackRow> = emptyList(),
     val recording: Boolean = false,
@@ -117,9 +131,13 @@ import kotlinx.serialization.Serializable
 )
 
 @Serializable data class WeatherArea(val north: String = "", val south: String = "", val west: String = "", val east: String = "")
+@Serializable data class CruisingRegion(val label: String = "", val north: String = "", val south: String = "", val west: String = "", val east: String = "")
 @Serializable data class WeatherGroup(val id: String = "", val label: String = "", val default: Boolean = false)
 /** A forecast model to pick (`flows::weather::model_choices`): what it is and what is loaded of it. */
-@Serializable data class ModelChoice(val id: String = "", val label: String = "", val about: String = "", val detail: String = "", val loaded: Boolean = false, val shown: Boolean = false)
+@Serializable data class ModelChoice(
+    val id: String = "", val label: String = "", val about: String = "", val detail: String = "",
+    val loaded: Boolean = false, val shown: Boolean = false, val ageHours: Long? = null, val stale: Boolean = false,
+)
 /** One loaded model against the measured wind (`flows::perf::tracking`). */
 @Serializable data class TrackingRow(val label: String = "", val text: String = "", val best: Boolean = false)
 @Serializable data class WeatherPage(
@@ -128,11 +146,16 @@ import kotlinx.serialization.Serializable
     /** The model shown, which weather routes use unless another is picked. */
     val model: String = "gfs", val modelLabel: String = "GFS", val models: List<ModelChoice> = emptyList(),
     val loaded: Boolean = false, val fields: Int = 0, val run: String? = null, val from: String? = null, val to: String? = null,
+    val ageHours: Long? = null, val stale: Boolean = false, val staleAfterHours: Long = 12,
     /** What colours the sea ("none", "wind" or "waves"), and what is drawn over it. */
     val fill: String = "wind", val barbs: Boolean = true, val pressure: Boolean = true, val waveArrows: Boolean = true, val picking: Boolean = false, val noWaves: String? = null,
     val rect: WeatherArea? = null, val horizons: List<String> = emptyList(), val steps: List<String> = emptyList(), val groups: List<WeatherGroup> = emptyList(),
     /** Tidal streams and ocean currents, shared by every model (`currents::page`). */
     val currents: CurrentsPage? = null,
+    /** Saved reusable cruising region for weather downloads. */
+    val cruisingRegion: CruisingRegion? = null,
+    val cruisingRegionDays: Int = 7,
+    val regionDayOptions: List<Int> = listOf(7, 10, 14),
 )
 @Serializable data class CurrentSourceLine(val id: String = "", val label: String = "", val detail: String = "")
 @Serializable data class AtlasLine(val id: String = "", val name: String = "", val detail: String = "", val installed: Boolean = false)

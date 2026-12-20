@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
 
 pub struct NavStore {
     pub(crate) conn: Connection,
@@ -124,6 +124,30 @@ impl NavStore {
             conn.execute_batch(
                 "ALTER TABLE perf_samples ADD COLUMN f_cur_e REAL;
                  ALTER TABLE perf_samples ADD COLUMN f_cur_n REAL;",
+            )?;
+        }
+        if v < 8 {
+            // Cached weather-route and best-departure runs (`routing::history`), pruned per base route.
+            conn.execute_batch(
+                "CREATE TABLE routing_runs(
+                    id INTEGER PRIMARY KEY,
+                    source_route_id INTEGER NOT NULL REFERENCES routes(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    depart INTEGER NOT NULL,
+                    models TEXT NOT NULL,
+                    polar TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE INDEX routing_runs_route ON routing_runs(source_route_id, created_at DESC);",
+            )?;
+        }
+        if v < 9 {
+            // Link saved weather routes back to their source route and record save time for Passage sorting.
+            conn.execute_batch(
+                "ALTER TABLE route_plans ADD COLUMN source_route_id INTEGER REFERENCES routes(id) ON DELETE SET NULL;
+                 ALTER TABLE route_plans ADD COLUMN created_at INTEGER;",
             )?;
         }
         if v < SCHEMA_VERSION {
@@ -248,8 +272,16 @@ impl NavStore {
 
     pub fn save_plan(&self, route_id: i64, data: &[u8], times: &PlanTimes) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO route_plans(route_id, data, depart, arrive, arrives) VALUES (?1,?2,?3,?4,?5)",
-            params![route_id, data, times.depart.timestamp(), times.end.timestamp(), times.arrives as i64],
+            "INSERT OR REPLACE INTO route_plans(route_id, data, depart, arrive, arrives, source_route_id, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                route_id,
+                data,
+                times.depart.timestamp(),
+                times.end.timestamp(),
+                times.arrives as i64,
+                times.source_route_id,
+                times.created_at.map(|t| t.timestamp()),
+            ],
         )?;
         Ok(())
     }
@@ -259,6 +291,15 @@ impl NavStore {
         self.conn.execute(
             "UPDATE route_plans SET depart=?2, arrive=?3, arrives=?4 WHERE route_id=?1",
             params![route_id, times.depart.timestamp(), times.end.timestamp(), times.arrives as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Links a saved weather route plan to its parent source route.
+    pub fn set_plan_source(&self, route_id: i64, source_route_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE route_plans SET source_route_id=?2 WHERE route_id=?1",
+            params![route_id, source_route_id],
         )?;
         Ok(())
     }
@@ -275,10 +316,12 @@ impl NavStore {
 
     /// The routes that have a plan, with its times (None for a plan saved before they were kept).
     pub fn plan_times(&self) -> Result<Vec<(i64, Option<PlanTimes>)>> {
-        let mut st = self.conn.prepare("SELECT route_id, depart, arrive, arrives FROM route_plans")?;
+        let mut st = self.conn.prepare("SELECT route_id, depart, arrive, arrives, source_route_id, created_at FROM route_plans")?;
         st.query_map([], |r| {
+            let source_route_id: Option<i64> = r.get(4)?;
+            let created_at = from_ts(r.get(5)?);
             let times = match (from_ts(r.get(1)?), from_ts(r.get(2)?), r.get::<_, Option<i64>>(3)?) {
-                (Some(depart), Some(end), Some(arrives)) => Some(PlanTimes { depart, end, arrives: arrives != 0 }),
+                (Some(depart), Some(end), Some(arrives)) => Some(PlanTimes { depart, end, arrives: arrives != 0, source_route_id, created_at }),
                 _ => None,
             };
             Ok((r.get(0)?, times))
@@ -337,6 +380,93 @@ impl NavStore {
 
     pub fn track_exists(&self, id: i64) -> Result<bool> {
         Ok(self.conn.query_row("SELECT 1 FROM tracks WHERE id=?1", params![id], |_| Ok(())).optional()?.is_some())
+    }
+
+    // Routing run history
+
+    pub fn save_routing_run(
+        &self,
+        source_route_id: i64,
+        kind: &str,
+        data: &crate::routing::history::RoutingRunData,
+        keep: usize,
+    ) -> Result<i64> {
+        let now = Utc::now().timestamp();
+        let models = data.models_label();
+        let summary_json = serde_json::to_string(&data.summary()).unwrap_or_else(|_| "{}".into());
+        let blob = data.encode();
+        self.conn.execute(
+            "INSERT INTO routing_runs(source_route_id, created_at, kind, depart, models, polar, summary_json, data)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![source_route_id, now, kind, data.depart.timestamp(), models, data.polar, summary_json, blob],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        if keep > 0 {
+            self.conn.execute(
+                "DELETE FROM routing_runs WHERE source_route_id = ?1 AND id NOT IN (
+                    SELECT id FROM routing_runs WHERE source_route_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2
+                )",
+                params![source_route_id, keep as i64],
+            )?;
+        }
+        Ok(id)
+    }
+
+    pub fn routing_runs(&self, source_route_id: i64) -> Result<Vec<crate::routing::history::RoutingRunHeader>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, source_route_id, created_at, kind, depart, models, polar, summary_json
+             FROM routing_runs WHERE source_route_id = ?1 ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = st.query_map(params![source_route_id], |r| {
+            let summary_json: String = r.get(7)?;
+            let summary: crate::routing::history::RunSummary = serde_json::from_str(&summary_json).unwrap_or_default();
+            Ok(crate::routing::history::RoutingRunHeader {
+                id: r.get(0)?,
+                source_route_id: r.get(1)?,
+                created_at: from_ts(Some(r.get(2)?)).unwrap_or_default(),
+                kind: r.get(3)?,
+                depart: from_ts(Some(r.get(4)?)).unwrap_or_default(),
+                models: r.get(5)?,
+                polar: r.get(6)?,
+                summary,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn routing_run(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(crate::routing::history::RoutingRunHeader, crate::routing::history::RoutingRunData)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, source_route_id, created_at, kind, depart, models, polar, summary_json, data
+                 FROM routing_runs WHERE id = ?1",
+                params![run_id],
+                |r| {
+                    let summary_json: String = r.get(7)?;
+                    let summary: crate::routing::history::RunSummary = serde_json::from_str(&summary_json).unwrap_or_default();
+                    let header = crate::routing::history::RoutingRunHeader {
+                        id: r.get(0)?,
+                        source_route_id: r.get(1)?,
+                        created_at: from_ts(Some(r.get(2)?)).unwrap_or_default(),
+                        kind: r.get(3)?,
+                        depart: from_ts(Some(r.get(4)?)).unwrap_or_default(),
+                        models: r.get(5)?,
+                        polar: r.get(6)?,
+                        summary,
+                    };
+                    let blob: Vec<u8> = r.get(8)?;
+                    Ok((header, blob))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(h, blob)| crate::routing::history::RoutingRunData::decode(&blob).map(|d| (h, d))))
+    }
+
+    pub fn delete_routing_run(&self, run_id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM routing_runs WHERE id = ?1", params![run_id])? > 0)
     }
 
     // GPX
@@ -516,5 +646,53 @@ mod tests {
     fn empty_store_is_empty() {
         let s = NavStore::open_memory().unwrap();
         assert!(s.waypoints().unwrap().is_empty() && s.routes().unwrap().is_empty() && s.tracks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn routing_runs_save_prune_decode_delete_and_cascade() {
+        use crate::routing::history::{HistoryModelTrack, RoutingRunData};
+        use crate::routing::isochrone::Node;
+        use crate::weather::source::Source;
+
+        let s = NavStore::open_memory().unwrap();
+        let rid = s.insert_route(&route("La Paz -> Mazatlan", 2)).unwrap();
+        let make = |h: i64| {
+            let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+            RoutingRunData {
+                depart: t0 + chrono::Duration::hours(h),
+                dest: LatLon::new(23.2, -106.4),
+                polar: "Cruiser".into(),
+                currents: None,
+                tracks: vec![HistoryModelTrack {
+                    source: Source::Gfs,
+                    forecast_run: Some(t0),
+                    arrives: true,
+                    nodes: vec![
+                        Node { pos: LatLon::new(24.1, -110.3), time: t0, cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 12.0, twd: 320.0, motoring: false, current: (0.0, 0.0) },
+                        Node { pos: LatLon::new(23.2, -106.4), time: t0 + chrono::Duration::hours(30 + h), cog: 110.0, sog_kn: 6.0, heading: 110.0, tws_kn: 15.0, twd: 310.0, motoring: false, current: (0.0, 0.0) },
+                    ],
+                }],
+            }
+        };
+        let id1 = s.save_routing_run(rid, "route", &make(0), 2).unwrap();
+        let id2 = s.save_routing_run(rid, "route", &make(3), 2).unwrap();
+        let id3 = s.save_routing_run(rid, "window", &make(6), 2).unwrap();
+
+        let list = s.routing_runs(rid).unwrap();
+        assert_eq!(list.len(), 2, "pruned to keep=2");
+        assert_eq!(list[0].id, id3);
+        assert_eq!(list[1].id, id2);
+        assert!(s.routing_run(id1).unwrap().is_none(), "oldest pruned");
+
+        let (hdr, data) = s.routing_run(id3).unwrap().unwrap();
+        assert_eq!(hdr.kind, "window");
+        assert_eq!(data.tracks.len(), 1);
+        assert_eq!(data.tracks[0].nodes.len(), 2);
+
+        assert!(s.delete_routing_run(id2).unwrap());
+        assert_eq!(s.routing_runs(rid).unwrap().len(), 1);
+
+        assert!(s.delete_route(rid).unwrap());
+        assert!(s.routing_runs(rid).unwrap().is_empty(), "cascade deleted with parent route");
     }
 }

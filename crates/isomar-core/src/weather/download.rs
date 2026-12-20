@@ -107,6 +107,30 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+fn run_fetch(agent: &ureq::Agent, url: &str, fetch: &Fetch, part: &std::path::Path, cancel: &AtomicBool, stop: &AtomicBool, bytes: &AtomicU64) -> Result<(), DlError> {
+    match fetch {
+        Fetch::Whole => attempt_download(agent, url, part, cancel, stop, bytes),
+        Fetch::Ranges { index, params, crop } => attempt_ranges(agent, url, index, params, crop, part, cancel, stop, bytes),
+        Fetch::NoaaIdx { index, selectors, crop } => attempt_noaa_idx(agent, url, index, selectors, crop, part, cancel, stop, bytes),
+        Fetch::Files { urls, crop } => attempt_files(agent, urls, crop, part, cancel, stop, bytes),
+    }
+}
+
+fn try_fallback(agent: &ureq::Agent, job: &Job, part: &std::path::Path, path: &std::path::Path, cancel: &AtomicBool, stop: &AtomicBool, bytes: &AtomicU64) -> Option<Result<PathBuf, DlError>> {
+    let (fb_url, fb_fetch) = job.fallback.as_ref()?;
+    crate::log!("weather: trying fallback {fb_url} for f{:03} of {}", job.fhour, job.run);
+    let _ = std::fs::remove_file(part);
+    match run_fetch(agent, fb_url, fb_fetch, part, cancel, stop, bytes) {
+        Ok(()) => Some(std::fs::rename(part, path).map(|()| path.to_path_buf()).map_err(|e| DlError::Io(e.to_string()))),
+        Err(DlError::Cancelled) => Some(Err(DlError::Cancelled)),
+        Err(e) => {
+            crate::log!("weather: fallback failed for f{:03} of {}: {e}", job.fhour, job.run);
+            let _ = std::fs::remove_file(part);
+            None
+        }
+    }
+}
+
 fn fetch_one(agent: &ureq::Agent, job: &Job, cache: &Cache, cancel: &AtomicBool, stop: &AtomicBool, bytes: &AtomicU64) -> Result<PathBuf, DlError> {
     let path = cache.job_path(job);
     if let Ok(existing) = std::fs::read(&path)
@@ -127,31 +151,42 @@ fn fetch_one(agent: &ureq::Agent, job: &Job, cache: &Cache, cancel: &AtomicBool,
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(400 * 2u64.pow(attempt)));
         }
-        let got = match &job.fetch {
-            Fetch::Whole => attempt_download(agent, &job.url, &part, cancel, stop, bytes),
-            Fetch::Ranges { index, params, crop } => attempt_ranges(agent, &job.url, index, params, crop, &part, cancel, stop, bytes),
-            Fetch::Files { urls, crop } => attempt_files(agent, urls, crop, &part, cancel, stop, bytes),
-        };
+        let got = run_fetch(agent, &job.url, &job.fetch, &part, cancel, stop, bytes);
         match got {
             Ok(()) => {
                 std::fs::rename(&part, &path).map_err(|e| DlError::Io(e.to_string()))?;
                 return Ok(path);
             }
-            Err(e @ (DlError::Cancelled | DlError::NotAvailable(_) | DlError::Io(_))) => {
+            Err(e @ (DlError::Cancelled | DlError::Io(_))) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+            Err(e @ DlError::NotAvailable(_)) => {
+                if let Some(res) = try_fallback(agent, job, &part, &path, cancel, stop, bytes) {
+                    return res;
+                }
                 let _ = std::fs::remove_file(&part);
                 return Err(e);
             }
             Err(e) => {
                 crate::log!("weather: attempt {}/{ATTEMPTS} for f{:03} of {} failed: {e}", attempt + 1, job.fhour, job.run);
-                if matches!(e, DlError::Throttled(_)) && attempt + 1 < ATTEMPTS {
-                    // Every worker waits: the block is on us, not on this file.
-                    let d = BLOCK_PAUSE * (attempt + 1);
-                    crate::log!("weather: pausing all requests for {d:?}");
-                    THROTTLE.pause(d);
+                if matches!(e, DlError::Throttled(_)) {
+                    if let Some(res) = try_fallback(agent, job, &part, &path, cancel, stop, bytes) {
+                        return res;
+                    }
+                    if attempt + 1 < ATTEMPTS {
+                        // Every worker waits: the block is on us, not on this file.
+                        let d = BLOCK_PAUSE * (attempt + 1);
+                        crate::log!("weather: pausing all requests for {d:?}");
+                        THROTTLE.pause(d);
+                    }
                 }
                 last = e;
             }
         }
+    }
+    if let Some(res) = try_fallback(agent, job, &part, &path, cancel, stop, bytes) {
+        return res;
     }
     let _ = std::fs::remove_file(&part);
     crate::log!("weather: giving up on f{:03} of {}: {last}", job.fhour, job.run);
@@ -160,15 +195,19 @@ fn fetch_one(agent: &ureq::Agent, job: &Job, cache: &Cache, cancel: &AtomicBool,
 
 const MAX_REDIRECTS: usize = 5;
 
-/// Whether requests to `url` wait their turn behind the NOMADS throttle. ECMWF's open-data server
-/// takes hundreds of connections at once, and a step of it is several requests.
+/// Whether requests to `url` wait their turn behind the NOMADS throttle. ECMWF's open-data server,
+/// DWD's open data, and AWS S3 mirrors take high concurrency without rate-limiting like NOMADS.
 fn throttled(url: &str) -> bool {
-    !url.starts_with("https://data.ecmwf.int/") && !url.starts_with("https://opendata.dwd.de/")
+    !url.starts_with("https://data.ecmwf.int/")
+        && !url.starts_with("https://opendata.dwd.de/")
+        && !url.starts_with("https://noaa-gfs-bdp-pds.s3.amazonaws.com/")
+        && !url.starts_with("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/")
 }
 
-/// A GET that follows redirects itself; anything but a 2xx is an error. With `range` (first and
-/// last byte), only those bytes: a server that sends the whole file instead is an error too.
-fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>, cancelled: &dyn Fn() -> bool) -> Result<ureq::http::Response<ureq::Body>, DlError> {
+/// A GET that follows redirects itself; anything but a 2xx is an error. With `range` (first byte
+/// and optional last byte), only those bytes: a server that sends the whole file instead is an
+/// error too.
+fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, Option<u64>)>, cancelled: &dyn Fn() -> bool) -> Result<ureq::http::Response<ureq::Body>, DlError> {
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         if throttled(&url) && !THROTTLE.wait(INTERVAL, cancelled) {
@@ -180,7 +219,11 @@ fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>, cancelled: &dy
         let started = std::time::Instant::now();
         let mut req = agent.get(&url);
         if let Some((first, last)) = range {
-            req = req.header("Range", format!("bytes={first}-{last}"));
+            let header = match last {
+                Some(end) => format!("bytes={first}-{end}"),
+                None => format!("bytes={first}-"),
+            };
+            req = req.header("Range", header);
         }
         let resp = match req.call() {
             Ok(r) => r,
@@ -347,7 +390,7 @@ fn attempt_ranges(agent: &ureq::Agent, url: &str, index: &str, params: &[&str], 
     let mut out = Vec::new();
     let mut fetched = 0u64;
     for (offset, len) in ranges {
-        let mut resp = get(agent, url, Some((offset, offset + len - 1)), &cancelled)?;
+        let mut resp = get(agent, url, Some((offset, Some(offset + len - 1))), &cancelled)?;
         let body = read_body(&mut resp, cancel, stop, bytes)?;
         if body.len() as u64 != len || !looks_complete(&body) {
             return Err(DlError::Http("a field was cut short".into()));
@@ -362,6 +405,81 @@ fn attempt_ranges(agent: &ureq::Agent, url: &str, index: &str, params: &[&str], 
     crate::log!("weather: {url}: {} fields, {fetched} bytes in {:?}, {} cached", params.len(), started.elapsed(), out.len());
     if out.is_empty() {
         return Err(DlError::NotAvailable(format!("nothing of {params:?} over the area")));
+    }
+    std::fs::write(part, &out).map_err(|e| DlError::Io(e.to_string()))
+}
+
+/// Parses a colon-delimited NOAA `.idx` index and returns `(start, optional_end)` byte ranges
+/// for each requested `(var, level)` selector. The last record in the index uses `None` for end.
+pub fn noaa_idx_ranges(index: &str, selectors: &[(&str, &str)]) -> Vec<(u64, Option<u64>)> {
+    let entries: Vec<(u64, &str, &str)> = index
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(':');
+            let _num = parts.next()?;
+            let offset = parts.next()?.trim().parse::<u64>().ok()?;
+            let _date = parts.next()?;
+            let var = parts.next()?.trim();
+            let level = parts.next()?.trim();
+            Some((offset, var, level))
+        })
+        .collect();
+    selectors
+        .iter()
+        .filter_map(|(want_var, want_level)| {
+            let idx = entries.iter().position(|(_, var, level)| var == want_var && level == want_level)?;
+            let start = entries[idx].0;
+            let end = entries.get(idx + 1).and_then(|next| (next.0 > start).then_some(next.0 - 1));
+            Some((start, end))
+        })
+        .collect()
+}
+
+/// Reads the requested fields from a whole-globe NOAA GRIB2 file on AWS S3 using its `.idx`
+/// byte-range index, crops them to `area`, and writes the result to `part`.
+#[allow(clippy::too_many_arguments)]
+fn attempt_noaa_idx(
+    agent: &ureq::Agent,
+    url: &str,
+    index: &str,
+    selectors: &[(&str, &str)],
+    area: &Area,
+    part: &std::path::Path,
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+    bytes: &AtomicU64,
+) -> Result<(), DlError> {
+    let cancelled = || cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed);
+    let mut resp = get(agent, index, None, &cancelled)?;
+    let text = String::from_utf8(read_body(&mut resp, cancel, stop, bytes)?).map_err(|e| DlError::Http(e.to_string()))?;
+    let ranges = noaa_idx_ranges(&text, selectors);
+    if ranges.is_empty() {
+        return Err(DlError::NotAvailable(format!("none of {selectors:?} in {index}")));
+    }
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    let mut fetched = 0u64;
+    for (start, end) in ranges {
+        let mut resp = get(agent, url, Some((start, end)), &cancelled)?;
+        let body = read_body(&mut resp, cancel, stop, bytes)?;
+        if let Some(last) = end
+            && body.len() as u64 != (last - start + 1)
+        {
+            return Err(DlError::Http("a field was cut short".into()));
+        }
+        if !looks_complete(&body) {
+            return Err(DlError::Http("a field was cut short".into()));
+        }
+        fetched += body.len() as u64;
+        for f in super::grib::read_fields(&body).map_err(|e| DlError::Http(e.to_string()))? {
+            if let Some(grid) = crop(&f.grid, area) {
+                out.extend(super::gribwrite::encode(&super::model::Field { grid, ..f }));
+            }
+        }
+    }
+    crate::log!("weather: {url}: {} fields, {fetched} bytes in {:?}, {} cached", selectors.len(), started.elapsed(), out.len());
+    if out.is_empty() {
+        return Err(DlError::NotAvailable(format!("nothing of {selectors:?} over the area")));
     }
     std::fs::write(part, &out).map_err(|e| DlError::Io(e.to_string()))
 }
@@ -542,7 +660,8 @@ mod tests {
                         }
                         if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
                             let (a, b) = v.trim().split_once('-').unwrap();
-                            range = Some((a.parse().unwrap(), b.parse().unwrap()));
+                            let end = if b.is_empty() { usize::MAX } else { b.parse().unwrap() };
+                            range = Some((a.parse().unwrap(), end));
                         }
                     }
                     *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
@@ -594,6 +713,7 @@ mod tests {
             params: vec![Param::WindU],
             valid: run,
             fetch: Fetch::Whole,
+            fallback: None,
             member: None,
         }
     }
@@ -1004,5 +1124,43 @@ mod tests {
         let plan = plan_of(vec![job(port, "/x", 0)]);
         let e = fetch_plan(&plan, &Cache::new(dir.path()), &AtomicBool::new(false), &quiet).unwrap_err();
         assert!(matches!(e, DlError::Http(_)), "{e}");
+    }
+
+    #[test]
+    fn noaa_idx_ranges_parses_mid_and_last_entries() {
+        let idx = "\
+1:0:d=2026102600:UGRD:10 m above ground:anl:
+2:100:d=2026102600:VGRD:10 m above ground:anl:
+3:250:d=2026102600:PRMSL:mean sea level:anl:
+";
+        let got = noaa_idx_ranges(idx, &[("UGRD", "10 m above ground"), ("PRMSL", "mean sea level"), ("MISSING", "surface")]);
+        assert_eq!(got, vec![(0, Some(99)), (250, None)]);
+    }
+
+    #[test]
+    fn fetch_plan_falls_back_to_noaa_idx_when_primary_throttles() {
+        let g = globe(2, 0.0);
+        let idx = b"1:0:d=2026102600:UGRD:10 m above ground:anl:\n".to_vec();
+        let srv = serve(vec![
+            ("/primary", Reply::Status(429)),
+            ("/mirror.idx", Reply::Body(idx)),
+            ("/mirror.grib2", Reply::Ranged(g)),
+        ]);
+        let mut j = job(srv.port, "/primary", 1);
+        j.fallback = Some((
+            format!("http://127.0.0.1:{}/mirror.grib2", srv.port),
+            Fetch::NoaaIdx {
+                index: format!("http://127.0.0.1:{}/mirror.idx", srv.port),
+                selectors: vec![("UGRD", "10 m above ground")],
+                crop: Area::new(-30.0, -60.0, 30.0, 60.0),
+            },
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let got = fetch_plan(&plan_of(vec![j]), &Cache::new(dir.path()), &AtomicBool::new(false), &quiet).unwrap();
+        assert_eq!(got.paths.len(), 1);
+        let data = std::fs::read(&got.paths[0]).unwrap();
+        let fields = super::super::grib::read_fields(&data).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].param, Param::WindU);
     }
 }

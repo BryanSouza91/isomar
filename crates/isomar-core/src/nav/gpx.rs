@@ -181,6 +181,41 @@ pub fn write(doc: &GpxDoc) -> String {
     s
 }
 
+/// A route waypoint enriched with ETA and commentary for Garmin / chartplotter GPX 1.1 export.
+#[derive(Clone, Debug)]
+pub struct RichRoutePoint {
+    pub name: String,
+    pub pos: LatLon,
+    pub time: Option<DateTime<Utc>>,
+    pub comment: String,
+}
+
+/// Writes a single GPX 1.1 `<rte>` with `<time>` and `<cmt>` on each `<rtept>`.
+/// Uses standard GPX 1.1 tags without artificial subdivisions so plotters such as Garmin import it cleanly.
+pub fn write_rich_route(name: &str, departure: Option<DateTime<Utc>>, points: &[RichRoutePoint]) -> String {
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<gpx version=\"1.1\" creator=\"Isomar\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
+    s.push_str("  <rte>\n");
+    s.push_str(&format!("    <name>{}</name>\n", esc(name)));
+    if let Some(d) = departure {
+        s.push_str(&format!("    <cmt>Depart {}</cmt>\n", time(&d)));
+    }
+    for p in points {
+        s.push_str(&format!("    <rtept lat=\"{:.7}\" lon=\"{:.7}\">\n", p.pos.lat, p.pos.lon));
+        if let Some(t) = p.time {
+            s.push_str(&format!("      <time>{}</time>\n", time(&t)));
+        }
+        s.push_str(&format!("      <name>{}</name>\n", esc(&p.name)));
+        if !p.comment.is_empty() {
+            s.push_str(&format!("      <cmt>{}</cmt>\n", esc(&p.comment)));
+        }
+        s.push_str("    </rtept>\n");
+    }
+    s.push_str("  </rte>\n</gpx>\n");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

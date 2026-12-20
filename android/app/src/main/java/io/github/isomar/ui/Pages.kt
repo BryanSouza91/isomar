@@ -30,6 +30,8 @@ import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CropFree
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DirectionsBoat
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FiberManualRecord
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Folder
@@ -72,6 +74,7 @@ import io.github.isomar.Detail
 import io.github.isomar.Model
 import io.github.isomar.Page
 import io.github.isomar.SourceRow
+import io.github.isomar.StatsTable
 import io.github.isomar.TaskSheet
 import io.github.isomar.WeatherArea
 
@@ -109,21 +112,113 @@ private fun PassagePage() {
             }
         }
     }
+    val groups = p.routeGroups
+    val hasChildren = groups.any { it.count > 0 }
+    var expandedIds by remember { mutableStateOf(setOf<Long>()) }
     SectionHeader("Routes") {
-        TextButton(onClick = { Model.command("new_route") }) {
-            Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.size(4.dp)); Text("New")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (hasChildren) {
+                TextButton(onClick = {
+                    val next = if (p.sort == "departure") "recent" else "departure"
+                    Model.send("passage_sort", Model.args("sort" to next))
+                }) { Text(if (p.sort == "departure") "Departure ↑" else "Recent ↓", fontSize = 12.sp) }
+            }
+            TextButton(onClick = { Model.command("new_route") }) {
+                Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.size(4.dp)); Text("New")
+            }
         }
     }
-    if (p.routes.isEmpty()) EmptyText("No routes. Use New, then tap the chart for each turn.")
+    if (groups.isEmpty() && p.routes.isEmpty()) EmptyText("No routes. Use New, then tap the chart for each turn.")
     else BoxedList {
-        p.routes.forEachIndexed { i, r ->
-            if (i > 0) ListDivider()
-            ListRow(
-                r.name, chips = r.detail, more = r.planned, icon = Icons.Outlined.Route, selected = r.active, dim = !r.visible,
-                onClick = { Model.command("zoom_route", r.id); Model.detail = Detail.Route(r.id) },
-            ) {
-                IconButton(onClick = { Model.send("start_route", Model.args("id" to r.id)) }) { Icon(Icons.Filled.PlayArrow, "Follow this route") }
-                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = c(Tok.textMuted), modifier = Modifier.padding(end = 8.dp))
+        if (groups.isNotEmpty()) {
+            groups.forEachIndexed { i, g ->
+                if (i > 0) ListDivider()
+                val r = g.route
+                if (g.count == 0) {
+                    ListRow(
+                        r.name, chips = r.detail, more = r.planned, icon = Icons.Outlined.Route, selected = r.active, dim = !r.visible,
+                        onClick = { Model.command("zoom_route", r.id); Model.detail = Detail.Route(r.id) },
+                    ) {
+                        IconButton(onClick = { Model.send("start_route", Model.args("id" to r.id)) }) { Icon(Icons.Filled.PlayArrow, "Follow this route") }
+                        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = c(Tok.textMuted), modifier = Modifier.padding(end = 8.dp))
+                    }
+                } else {
+                    val isOpen = r.id in expandedIds
+                    val counts = buildList {
+                        if (g.weatherRoutes.isNotEmpty()) add("${g.weatherRoutes.size} saved")
+                        if (g.runs.isNotEmpty()) add("${g.runs.size} runs")
+                    }.joinToString(" · ")
+                    ListRow(
+                        r.name,
+                        chips = r.detail + Chip(null, counts, counts),
+                        icon = Icons.Outlined.Route,
+                        selected = r.active,
+                        dim = !r.visible,
+                        onClick = { expandedIds = if (isOpen) expandedIds - r.id else expandedIds + r.id },
+                    ) {
+                        IconButton(onClick = { Model.send("start_route", Model.args("id" to r.id)) }) { Icon(Icons.Filled.PlayArrow, "Follow this route") }
+                        IconButton(onClick = { Model.command("zoom_route", r.id); Model.detail = Detail.Route(r.id) }) {
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Route details")
+                        }
+                        Icon(if (isOpen) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, tint = c(Tok.textMuted), modifier = Modifier.padding(end = 8.dp))
+                    }
+                    if (isOpen) {
+                        Column(Modifier.fillMaxWidth().background(c(Tok.windowBg)).padding(start = 24.dp)) {
+                            if (g.runs.size >= 2) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("${g.runs.size} cached runs", fontSize = 12.sp, color = c(Tok.textMuted))
+                                    TextButton(onClick = {
+                                        Model.call<StatsTable>("route_history_compare", Model.args("id" to r.id))?.let { Model.sheet = TaskSheet.Stats(it) }
+                                    }) { Text("Compare") }
+                                }
+                            }
+                            g.weatherRoutes.forEach { wr ->
+                                ListDivider()
+                                ListRow(
+                                    wr.name,
+                                    chips = wr.planned.ifEmpty { wr.detail },
+                                    icon = Icons.Outlined.Sailing,
+                                    selected = wr.active,
+                                    dim = !wr.visible,
+                                    onClick = { Model.command("zoom_route", wr.id); Model.detail = Detail.Route(wr.id) },
+                                ) {
+                                    IconButton(onClick = { Model.send("start_route", Model.args("id" to wr.id)) }) { Icon(Icons.Filled.PlayArrow, "Follow this route") }
+                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = c(Tok.textMuted), modifier = Modifier.padding(end = 8.dp))
+                                }
+                            }
+                            g.runs.forEach { h ->
+                                ListDivider()
+                                Row(
+                                    Modifier.fillMaxWidth().clickable { Model.send("route_history_open", Model.args("run_id" to h.id)) }.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("${h.depart} · ${h.models}", fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${h.summary} · ${h.kind} · saved ${h.created}", fontSize = 12.sp, color = c(Tok.textMuted), maxLines = 2)
+                                    }
+                                    IconButton(onClick = { Model.send("route_history_delete", Model.args("run_id" to h.id)) }) {
+                                        Icon(Icons.Outlined.Close, "Delete run")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            p.routes.forEachIndexed { i, r ->
+                if (i > 0) ListDivider()
+                ListRow(
+                    r.name, chips = r.detail, more = r.planned, icon = Icons.Outlined.Route, selected = r.active, dim = !r.visible,
+                    onClick = { Model.command("zoom_route", r.id); Model.detail = Detail.Route(r.id) },
+                ) {
+                    IconButton(onClick = { Model.send("start_route", Model.args("id" to r.id)) }) { Icon(Icons.Filled.PlayArrow, "Follow this route") }
+                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = c(Tok.textMuted), modifier = Modifier.padding(end = 8.dp))
+                }
             }
         }
     }
@@ -189,7 +284,22 @@ private fun WeatherPageView() {
     }
     if (w.loaded) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) {
-            Text("${w.modelLabel} loaded", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${w.modelLabel} loaded", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                w.ageHours?.let { h ->
+                    val label = if (w.stale) "Stale · ${h}h old" else "${h}h old"
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c(if (w.stale) Tok.onWarning else Tok.viewBg),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(c(if (w.stale) Tok.warningBg else Tok.ok))
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
             w.run?.let { Text("Run $it", fontSize = 13.sp, color = c(Tok.textMuted)) }
             if (w.from != null && w.to != null) Text("${w.from} to ${w.to}", fontSize = 13.sp, color = c(Tok.textMuted))
         }
@@ -203,6 +313,29 @@ private fun WeatherPageView() {
         }
         OutlinedButton(onClick = { Model.send("weather_pick") }) {
             Icon(Icons.Outlined.CropFree, null, Modifier.size(18.dp)); Spacer(Modifier.size(6.dp)); Text("Draw an area")
+        }
+    }
+    SectionHeader("Cruising region")
+    EmptyText(w.cruisingRegion?.let { "${it.label} — routes inside this box reuse one forecast download." } ?: "Not set. Set from the current chart view to cache one forecast for all routes in the area.")
+    if (w.cruisingRegion != null) {
+        val opts = w.regionDayOptions.ifEmpty { listOf(7, 10, 14) }
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            opts.forEachIndexed { i, days ->
+                SegmentedButton(
+                    selected = w.cruisingRegionDays == days,
+                    onClick = { Model.send("weather_region_days_set", Model.args("days" to days)) },
+                    shape = SegmentedButtonDefaults.itemShape(i, opts.size),
+                ) { Text("$days days", maxLines = 1) }
+            }
+        }
+    }
+    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { Model.send("weather_cruising_region_set") }) { Text("Set from view") }
+        if (w.cruisingRegion != null) {
+            Button(onClick = { Model.job("weather") { Model.send("weather_sync_region") } }, modifier = Modifier.jobBusy(Model.busy("weather"))) {
+                JobLabel("Sync region", Model.busy("weather"), Icons.Outlined.CloudDownload)
+            }
+            OutlinedButton(onClick = { Model.send("weather_cruising_region_clear") }) { Text("Clear") }
         }
     }
     Model.weatherReadout?.let { r ->
