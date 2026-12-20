@@ -41,11 +41,13 @@ pub struct RoutePoint {
     pub name: String,
     pub pos: LatLon,
     pub arrival_radius_nm: f64,
+    /// Optional anchorage wait time at an intermediate stopover, in hours.
+    pub wait_hours: Option<f64>,
 }
 
 impl RoutePoint {
     pub fn new(name: impl Into<String>, pos: LatLon) -> RoutePoint {
-        RoutePoint { name: name.into(), pos, arrival_radius_nm: DEFAULT_ARRIVAL_RADIUS_NM }
+        RoutePoint { name: name.into(), pos, arrival_radius_nm: DEFAULT_ARRIVAL_RADIUS_NM, wait_hours: None }
     }
 }
 

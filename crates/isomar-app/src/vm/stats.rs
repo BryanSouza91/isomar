@@ -132,14 +132,15 @@ pub fn sections(alts: &[&Alternative]) -> Vec<Section> {
         });
     }
 
-    out.push(Section {
-        title: gettext("Other"),
-        rows: vec![
-            (gettext("Tacks"), col(&|s| count(s.tacks))),
-            (gettext("Gybes"), col(&|s| count(s.gybes))),
-            (gettext("In the dark (sun more than 6° down)"), col(&|s| share(s.dark_hours, s.hours))),
-        ],
-    });
+    let mut other_rows = vec![
+        (gettext("Tacks"), col(&|s| count(s.tacks))),
+        (gettext("Gybes"), col(&|s| count(s.gybes))),
+        (gettext("In the dark (sun more than 6° down)"), col(&|s| share(s.dark_hours, s.hours))),
+    ];
+    if stats.iter().any(|s| s.anchor_hours > 0.05) {
+        other_rows.push((gettext("At anchor"), col(&|s| share(s.anchor_hours, s.hours))));
+    }
+    out.push(Section { title: gettext("Other"), rows: other_rows });
     out
 }
 

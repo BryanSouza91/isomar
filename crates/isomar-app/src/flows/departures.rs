@@ -281,6 +281,7 @@ pub async fn scan_with(app: &Rc<AppState>, search: &Search, deps: Vec<DateTime<U
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_on(app: &Rc<AppState>, search: &Search, model: Source, earliest: DateTime<Utc>, deps: Vec<DateTime<Utc>>, w: Weights, progress: Arc<ScanProgress>) -> Option<Scan> {
     let (start, dest, b) = (search.start, search.dest, search.area);
+    let stops = search.stops.clone();
     let store = routing::ModelWeather::of(&app.weather.borrow(), model, &b).unwrap_or_default();
     let (polar, land, settings, p2) = (search.polar.clone(), search.land.clone(), search.settings.clone(), progress);
     let started = std::time::Instant::now();
@@ -293,7 +294,7 @@ pub async fn scan_on(app: &Rc<AppState>, search: &Search, model: Source, earlies
     let result = bg(move || {
         let env = store.env();
         let env = Bounded { env: env.as_ref(), bounds: b };
-        window::scan_since(earliest, start, dest, &deps, &polar, &env, land.as_ref(), &settings, &w, Some(&p2))
+        window::scan_legs_since(earliest, start, dest, &stops, &deps, &polar, &env, land.as_ref(), &settings, &w, Some(&p2))
     })
     .await;
     isomar_core::log!("weather window: {n} departures in {:.1} s", started.elapsed().as_secs_f64());
@@ -352,12 +353,14 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
         app.apply_settings();
     }
     let (start, dest) = (r.points[0].pos, r.points[r.points.len() - 1].pos);
+    let stops = crate::core::routing::multileg::stopovers_of(&r);
+    let wait_h = crate::core::routing::multileg::total_wait_hours(&stops);
     let w = req.prefs.weights.clone();
     job.detail(&gettext("Finding the way by water"));
     let (area, sea_nm, path) = routing::passage_area(app, start, dest).await;
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
     let extra: Vec<Group> = [(w.gusts > 0.0, Group::Gust), (w.waves > 0.0, Group::Waves)].into_iter().filter(|e| e.0).map(|e| e.1).collect();
-    let until = req.earliest + Duration::minutes(((req.prefs.days * 24.0 + routing::passage_hours(sea_nm)) * 60.0) as i64);
+    let until = req.earliest + Duration::minutes(((req.prefs.days * 24.0 + routing::passage_hours(sea_nm) + wait_h) * 60.0) as i64);
     let models = routing::forecasts_for(app, job, &routing::models_of(app, &req.sources), &points, area, &extra, until, req.earliest, &gettext("No departure to try"), req.cached_only).await;
     if models.is_empty() {
         return;
@@ -381,7 +384,7 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     settings.weights = Some(req.prefs.weights.clone());
     job.detail(&gettext("Preparing the land"));
     let (land, missing_tiles) = routing::prepare_land(app, start, dest, area, sea_nm, &path, req.cached_only).await;
-    let search = Rc::new(Search { source: models[0], start, dest, polar, settings, area, land: Arc::new(land) });
+    let search = Rc::new(Search { source: models[0], start, dest, stops, polar, settings, area, land: Arc::new(land) });
 
     // One scan a model, of the same departures, one after the other (each uses every core).
     let progress: Vec<Arc<ScanProgress>> = models.iter().map(|_| Arc::new(ScanProgress::new(deps.len()))).collect();

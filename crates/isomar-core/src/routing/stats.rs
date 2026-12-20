@@ -91,6 +91,8 @@ pub struct Stats {
     pub wind_against_tide_hours: f64,
     /// Hours spent waiting for the stream to turn (`Node::holding`).
     pub hold_hours: f64,
+    /// Hours spent waiting at anchor between legs (`multileg::is_anchored_leg`).
+    pub anchor_hours: f64,
 }
 
 impl Stats {
@@ -109,6 +111,10 @@ impl Stats {
             }
             let mid = a.time + (b.time - a.time) / 2;
             s.hours += h;
+            if super::multileg::is_anchored_leg(a, b) {
+                s.anchor_hours += h;
+                continue;
+            }
             s.distance_nm += a.pos.distance_nm(&b.pos);
             s.max_sog_kn = s.max_sog_kn.max(b.sog_kn);
             wind_sum += b.tws_kn * h;
@@ -163,9 +169,10 @@ impl Stats {
                 side = Some(angle);
             }
         }
-        if s.hours > 0.0 {
-            s.avg_sog_kn = s.distance_nm / s.hours;
-            s.mean_tws_kn = wind_sum / s.hours;
+        let underway = s.hours - s.anchor_hours;
+        if underway > 0.0 {
+            s.avg_sog_kn = s.distance_nm / underway;
+            s.mean_tws_kn = wind_sum / underway;
         }
         s
     }

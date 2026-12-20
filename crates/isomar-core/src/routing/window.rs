@@ -128,7 +128,7 @@ pub struct Measures {
 /// each leg; the wind is the one the router sailed with.
 pub fn measure(path: &[Node], stats: &Stats, env: &dyn Environment, w: &Weights, earliest: DateTime<Utc>) -> Measures {
     let mut m = Measures {
-        hours: stats.hours,
+        hours: stats.hours - stats.anchor_hours,
         upwind_hours: stats.sail_hours[0],
         engine_hours: stats.motor_hours,
         night_hours: stats.dark_hours,
@@ -141,7 +141,7 @@ pub fn measure(path: &[Node], stats: &Stats, env: &dyn Environment, w: &Weights,
     for leg in path.windows(2) {
         let (a, b) = (&leg[0], &leg[1]);
         let h = hours(b.time - a.time);
-        if h <= 0.0 {
+        if h <= 0.0 || super::multileg::is_anchored_leg(a, b) {
             continue;
         }
         if b.tws_kn >= w.strong_wind_kn {
@@ -442,6 +442,24 @@ pub fn scan(start: LatLon, dest: LatLon, departures: &[DateTime<Utc>], polar: &P
 /// departures a refinement adds between those tried (`around_best`).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_since(earliest: DateTime<Utc>, start: LatLon, dest: LatLon, departures: &[DateTime<Utc>], polar: &Polar, env: &dyn Environment, land: &dyn Land, s: &Settings, w: &Weights, progress: Option<&ScanProgress>) -> Result<Scan, RouteError> {
+    scan_legs_since(earliest, start, dest, &[], departures, polar, env, land, s, w, progress)
+}
+
+/// Like [`scan_since`], routing each candidate departure through intermediate anchorage `stops`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_legs_since(
+    earliest: DateTime<Utc>,
+    start: LatLon,
+    dest: LatLon,
+    stops: &[super::multileg::Stopover],
+    departures: &[DateTime<Utc>],
+    polar: &Polar,
+    env: &dyn Environment,
+    land: &dyn Land,
+    s: &Settings,
+    w: &Weights,
+    progress: Option<&ScanProgress>,
+) -> Result<Scan, RouteError> {
     let own;
     let progress = match progress {
         Some(p) => p,
@@ -471,7 +489,7 @@ pub fn scan_since(earliest: DateTime<Utc>, start: LatLon, dest: LatLon, departur
             let result = if progress.cancelled() {
                 Err(Failure::Route(RouteError::Cancelled))
             } else {
-                match isochrone::explore(start, dest, depart, polar, env, land, s, Some(&progress.runs[i])) {
+                match super::multileg::explore_legs(start, dest, stops, depart, polar, env, land, s, Some(&progress.runs[i])) {
                     Ok(ex) => {
                         let passage = passage_of(&ex, env, w, earliest);
                         if let Ok(p) = &passage {

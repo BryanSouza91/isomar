@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.WbCloudy
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -139,6 +142,7 @@ private fun RouteDetail(id: Long) {
     // The form as last loaded or saved: Save is offered only once it differs.
     var saved by remember(id) { mutableStateOf(listOf<Any>()) }
     var summary by remember(id) { mutableStateOf(emptyList<Chip>()) }
+    var points by remember(id) { mutableStateOf(emptyList<JsonObject>()) }
     var legs by remember(id) { mutableStateOf(emptyList<JsonObject>()) }
     var plan by remember(id) { mutableStateOf<JsonObject?>(null) }
     // Made by weather routing: not offered weather routing or a best departure again.
@@ -151,6 +155,7 @@ private fun RouteDetail(id: Long) {
         name = d.str("name"); speed = fmtG(d.num("speed_kn") ?: 5.0); departure = d.str("departure"); visible = d.bool("visible") ?: true
         saved = listOf(name, speed, departure, visible)
         summary = chipsOf(d["chips"])
+        points = (d["points"] as? JsonArray)?.map { it.jsonObject } ?: emptyList()
         legs = (d["legs"] as? JsonArray)?.map { it.jsonObject } ?: emptyList()
         plan = d["plan"] as? JsonObject
         weatherRoute = d.bool("weather_route") ?: false
@@ -219,6 +224,35 @@ private fun RouteDetail(id: Long) {
                 val e = Model.send("route_save", Model.args("id" to id, "name" to name, "speed_kn" to (speed.toDoubleOrNull() ?: 5.0), "departure" to departure, "visible" to visible))
                 if (e != null) Model.error = io.github.isomar.ErrorRequest("Could not save the route", e) else { stamp++; Model.show("Route saved") }
             }) { Text("Save") }
+        }
+        if (!weatherRoute && points.size >= 3) {
+            SectionHeader("Anchorage stops")
+            BoxedList {
+                for (idx in 1 until points.size - 1) {
+                    val p = points[idx]
+                    val waitH = p.num("wait_hours") ?: 0.0
+                    if (idx > 1) ListDivider()
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(p.str("name"), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                            Text(if (waitH > 0.0) "Wait ${fmtG(waitH)}h" else "Pass through", fontSize = 12.sp, color = c(Tok.textMuted))
+                        }
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for ((label, hours) in listOf("Pass" to null, "12h" to 12.0, "24h" to 24.0, "36h" to 36.0, "48h" to 48.0, "72h" to 72.0)) {
+                                val active = (hours == null && waitH <= 0.0) || (hours != null && kotlin.math.abs(waitH - hours) < 0.01)
+                                FilterChip(
+                                    selected = active,
+                                    onClick = {
+                                        Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to hours))
+                                        stamp++
+                                    },
+                                    label = { Text(label, fontSize = 12.sp) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (legs.isNotEmpty()) {
             SectionHeader("Legs")

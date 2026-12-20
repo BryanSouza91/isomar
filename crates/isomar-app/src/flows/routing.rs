@@ -351,6 +351,8 @@ pub struct Search {
     pub source: Source,
     pub start: LatLon,
     pub dest: LatLon,
+    /// Intermediate anchorage stopovers with wait times.
+    pub stops: Vec<crate::core::routing::multileg::Stopover>,
     pub polar: Arc<Polar>,
     pub settings: Settings,
     pub area: Bounds,
@@ -497,6 +499,7 @@ pub fn next_preview_id() -> u64 {
 /// and previews what it found. Returns whether the statistics should open at once (`ISOMAR_ROUTER_STATS`).
 pub async fn compute_with(app: &Rc<AppState>, source: NavRoute, search: &Search, depart: chrono::DateTime<Utc>, missing_tiles: usize, progress: Arc<Progress>) -> bool {
     let (start, dest, b) = (search.start, search.dest, search.area);
+    let stops = search.stops.clone();
     let store = ModelWeather::of(&app.weather.borrow(), search.source, &b).unwrap_or_default();
     let (polar, land, settings) = (search.polar.clone(), search.land.clone(), search.settings.clone());
     let p2 = progress.clone();
@@ -532,7 +535,7 @@ pub async fn compute_with(app: &Rc<AppState>, source: NavRoute, search: &Search,
         // weather there either and stops at the edge of the box.
         let env = store.env();
         let env = Bounded { env: env.as_ref(), bounds: b };
-        isochrone::explore(start, dest, depart, &polar, &env, land.as_ref(), &settings, Some(&p2))
+        crate::core::routing::multileg::explore_legs(start, dest, &stops, depart, &polar, &env, land.as_ref(), &settings, Some(&p2))
     })
     .await;
     drop(end);
@@ -729,10 +732,12 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
         return;
     }
     let (start, dest) = (r.points[0].pos, r.points[r.points.len() - 1].pos);
+    let stops = crate::core::routing::multileg::stopovers_of(&r);
+    let wait_h = crate::core::routing::multileg::total_wait_hours(&stops);
     job.detail(&gettext("Finding the way by water"));
     let (area, sea_nm, path) = passage_area(app, start, dest).await;
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
-    let until = req.depart + chrono::Duration::minutes((passage_hours(sea_nm) * 60.0) as i64);
+    let until = req.depart + chrono::Duration::minutes(((passage_hours(sea_nm) + wait_h) * 60.0) as i64);
     let models = forecasts_for(app, job, &models_of(app, &req.sources), &points, area, &[], until, req.depart, &gettext("No route found"), req.cached_only).await;
     if models.is_empty() {
         return;
@@ -746,7 +751,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     settings.weights = Some(app.settings.borrow().weather_window.weights.clone());
     job.detail(&gettext("Preparing the land"));
     let (land, missing_tiles) = prepare_land(app, start, dest, area, sea_nm, &path, req.cached_only).await;
-    let search = Search { source: models[0], start, dest, polar, settings, area, land: Arc::new(land) };
+    let search = Search { source: models[0], start, dest, stops, polar, settings, area, land: Arc::new(land) };
 
     let progress = Arc::new(Progress::default());
     follow_search(job, progress.clone());
@@ -764,6 +769,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
 pub async fn compute_models(app: &Rc<AppState>, route: NavRoute, search: &Search, models: &[Source], depart: chrono::DateTime<Utc>, missing_tiles: usize, progress: Arc<Progress>) -> bool {
     use crate::core::routing::compare::{self, CrossCheck};
     let (start, dest, b) = (search.start, search.dest, search.area);
+    let stops = search.stops.clone();
     let stores: Vec<(Source, ModelWeather)> = {
         let w = app.weather.borrow();
         models.iter().filter_map(|m| Some((*m, ModelWeather::of(&w, *m, &b)?))).collect()
@@ -785,7 +791,7 @@ pub async fn compute_models(app: &Rc<AppState>, route: NavRoute, search: &Search
         for (m, store) in &stores {
             let env = store.env();
             let env = Bounded { env: env.as_ref(), bounds: b };
-            match isochrone::explore(start, dest, depart, &polar2, &env, land.as_ref(), &settings2, Some(&p2)) {
+            match crate::core::routing::multileg::explore_legs(start, dest, &stops, depart, &polar2, &env, land.as_ref(), &settings2, Some(&p2)) {
                 Ok(ex) => runs.push((*m, ex)),
                 Err(RouteError::Cancelled) => return Err(RouteError::Cancelled),
                 Err(e) => {

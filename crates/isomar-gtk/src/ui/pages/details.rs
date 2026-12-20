@@ -167,6 +167,29 @@ pub fn route(app: &Rc<AppState>, id: i64) -> Option<adw::NavigationPage> {
     content.append(&props);
     content.append(&save);
 
+    let pts = r.get("points").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+    if !weather_route && pts.len() >= 3 {
+        let stops = adw::PreferencesGroup::builder()
+            .title(gettext("Anchorage stops"))
+            .description(gettext("Set a wait time (> 0 h) on intermediate waypoints to plan multi-day anchorage stopovers."))
+            .build();
+        for (idx, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+            let row = adw::SpinRow::with_range(0.0, 168.0, 1.0);
+            row.set_title(&str_of(p, "name"));
+            row.set_subtitle(&gettext("Wait hours (0 = pass through)"));
+            row.set_digits(0);
+            row.set_value(p.get("wait_hours").and_then(|v| v.as_f64()).unwrap_or(0.0));
+            let app = app.clone();
+            row.connect_value_notify(move |r| {
+                let v = r.value();
+                let wait = if v > 0.0 { json!(v) } else { json!(null) };
+                let _ = call(&app, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait }));
+            });
+            stops.add(&row);
+        }
+        content.append(&stops);
+    }
+
     let legs = adw::PreferencesGroup::builder().title(gettext("Legs")).build();
     for l in r.get("legs").and_then(|l| l.as_array()).cloned().unwrap_or_default() {
         let row = adw::ActionRow::builder().title(format!("{} → {}", str_of(&l, "from"), str_of(&l, "to"))).build();
