@@ -147,15 +147,19 @@ pub fn bracket_text(checks: &[crate::core::routing::plan::PlanCheck]) -> Option<
     Some(text)
 }
 
+/// Underway average speed over ground (excluding anchorage waits), clamped to valid route speed.
+fn planned_speed_kn(alt: &Alternative, fallback: f64) -> f64 {
+    let avg_sog = alt.stats().avg_sog_kn;
+    if avg_sog > 0.0 { avg_sog.clamp(0.5, 40.0) } else { fallback }
+}
+
 /// Saves the chosen alternative as a new route. One that stops where the
 /// forecast ends carries on to the destination in a straight line. With `check`, the saved route is
 /// sailed through each of its models' forecasts, for the spread of its arrival.
 pub fn use_alternative(app: &Rc<AppState>, source: &Route, depart: chrono::DateTime<Utc>, alt: &Alternative, dest: LatLon, land: Option<&dyn Land>, check: Option<CheckWith>) {
     let mut route = Route::new(gettext_f("Weather route: {name}", &[("name", &source.name)]));
     route.departure = Some(depart);
-    let dur = alt.end - depart;
-    let hours = dur.num_seconds() as f64 / 3600.0;
-    route.speed_kn = if hours > 0.0 { (alt.distance_nm / hours).clamp(0.5, 40.0) } else { source.speed_kn };
+    route.speed_kn = planned_speed_kn(alt, source.speed_kn);
     // Every tack and gybe, and the bends between them to within the user's tolerance of the path, so
     // the route lies on the one that was calculated, and off the land it kept clear of.
     let tolerance = app.settings.borrow().route_tolerance_nm.clamp(0.005, 5.0);
@@ -919,5 +923,35 @@ mod tests {
         assert!(explain(&RouteError::NoWeather).contains("forecast"));
         assert!(explain(&RouteError::NoProgress { hours: 12.0 }).contains("12"));
         assert!(explain(&RouteError::BlockedStart).contains("land"));
+    }
+
+    #[test]
+    fn planned_speed_excludes_anchorage_wait_time() {
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+        let start = LatLon::new(24.0, -110.0);
+        let mid = start.destination(90.0, 30.0);
+        let dest = mid.destination(90.0, 30.0);
+        let node = |pos, hours, sog_kn, tws_kn| isochrone::Node {
+            pos,
+            time: t0 + Duration::hours(hours),
+            cog: 90.0,
+            sog_kn,
+            heading: 90.0,
+            tws_kn,
+            twd: 0.0,
+            motoring: false,
+            current: (0.0, 0.0),
+        };
+        let path = vec![
+            node(start, 0, 0.0, 0.0),
+            node(mid, 5, 6.0, 12.0),
+            node(mid, 17, 0.0, 0.0),
+            node(dest, 22, 6.0, 12.0),
+        ];
+        let alt = Alternative::new(path, dest, true);
+        assert!((planned_speed_kn(&alt, 5.0) - 6.0).abs() < 0.01);
+
+        let stationary = Alternative::new(vec![node(start, 0, 0.0, 0.0), node(start, 6, 0.0, 0.0)], dest, false);
+        assert_eq!(planned_speed_kn(&stationary, 5.5), 5.5);
     }
 }
