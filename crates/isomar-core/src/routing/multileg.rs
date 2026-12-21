@@ -360,8 +360,68 @@ fn combined_sea_metrics(leg1: &Stats, m1: &Measures, leg2: &Stats, m2: &Measures
     (strong_wind_h, wave_h, max_tws_kn)
 }
 
+struct LegTreeState {
+    tree: Vec<TreeNode>,
+    fronts: Vec<Vec<usize>>,
+    joins: Vec<Vec<bool>>,
+    front_times: Vec<DateTime<Utc>>,
+    tail_idx: Option<usize>,
+}
+
+impl LegTreeState {
+    fn new() -> Self {
+        Self { tree: Vec::new(), fronts: Vec::new(), joins: Vec::new(), front_times: Vec::new(), tail_idx: None }
+    }
+
+    fn append_exploration(&mut self, ex: &Exploration, leg_nodes: &[Node]) {
+        let base = self.tree.len();
+        let attach = self.tail_idx;
+        for tn in &ex.tree {
+            let parent = match tn.parent {
+                Some(p) => Some(base + p),
+                None => attach,
+            };
+            self.tree.push(TreeNode { node: tn.node.clone(), parent });
+        }
+        let step_ms = ex.step.num_milliseconds();
+        for (k, (f, j)) in ex.fronts.iter().zip(&ex.joins).enumerate() {
+            self.fronts.push(f.iter().map(|&idx| base + idx).collect());
+            self.joins.push(j.clone());
+            let t = ex.front_times.get(k).copied().unwrap_or_else(|| ex.depart + ex.lead + Duration::milliseconds(step_ms * (k as i64 + 1)));
+            self.front_times.push(t);
+        }
+        // Locate the leaf in `self.tree[base..]` matching the winning leg's end so the next leg chains back to `start`.
+        let mut next_tail = leg_nodes.iter().rev().find_map(|n| {
+            self.tree[base..]
+                .iter()
+                .rposition(|tn| tn.node.time == n.time && tn.node.pos.distance_nm(&n.pos) < 1e-4)
+                .map(|rel| base + rel)
+        });
+        if next_tail.is_none() && !self.tree[base..].is_empty() {
+            next_tail = Some(self.tree.len() - 1);
+        }
+        if let Some(last_node) = leg_nodes.last() {
+            let matches_tail = next_tail.is_some_and(|i| self.tree[i].node.time == last_node.time && self.tree[i].node.pos.distance_nm(&last_node.pos) < 1e-4);
+            if !matches_tail {
+                let idx = self.tree.len();
+                self.tree.push(TreeNode { node: last_node.clone(), parent: next_tail.or(attach) });
+                next_tail = Some(idx);
+            }
+        }
+        self.tail_idx = next_tail;
+    }
+
+    fn push_stationary(&mut self, node: Node) {
+        let idx = self.tree.len();
+        self.tree.push(TreeNode { node, parent: self.tail_idx });
+        self.tail_idx = Some(idx);
+    }
+}
+
 struct BailoutChoice<'a> {
     bailout: &'a Bailout,
+    ex1: Exploration,
+    ex2: Exploration,
     leg1_nodes: Vec<Node>,
     leg2_nodes: Vec<Node>,
     arrive_b: DateTime<Utc>,
@@ -404,11 +464,16 @@ fn try_bailouts<'a>(
                 continue;
             }
         };
-        let Some(r1) = ex1.arrived else {
+        let Some(r1) = ex1.arrived.as_ref() else {
             notes[bi] = "Standby · could not reach bailout".into();
             continue;
         };
-        let leg1_nodes = r1.nodes;
+        let _ = r1;
+        let (leg1_nodes, ex1) = {
+            let mut ex1 = ex1;
+            let nodes = ex1.arrived.take().map(|r| r.nodes).expect("checked");
+            (nodes, ex1)
+        };
         let arrive_b = leg1_nodes.last().map_or(leg_depart, |n| n.time);
         let st1 = Stats::of(&leg1_nodes);
         let m1 = window::measure(&leg1_nodes, &st1, env, &sea_weights, leg_depart);
@@ -419,20 +484,20 @@ fn try_bailouts<'a>(
         let waits: Vec<f64> = (0..=steps).map(|k| MIN_BAILOUT_WAIT_H + k as f64 * HOLD_STEP_H).collect();
         let s2 = leg_settings(s, b.pos, leg.to);
 
-        type BailEval = (f64, DateTime<Utc>, Option<(Vec<Node>, Measures, Stats, f64)>);
+        type BailEval = (f64, DateTime<Utc>, Option<(Exploration, Vec<Node>, Measures, Stats, f64)>);
         let evals: Vec<BailEval> = waits
             .par_iter()
             .map(|&wait_h| {
                 let dep_b = arrive_b + Duration::seconds((wait_h * 3600.0).round() as i64);
                 let res = isochrone::explore(b.pos, leg.to, dep_b, polar, env, land, &s2, progress);
                 let eval = match res {
-                    Ok(ex2) if ex2.arrived.is_some() => {
-                        let nodes2 = ex2.arrived.expect("checked").nodes;
+                    Ok(mut ex2) if ex2.arrived.is_some() => {
+                        let nodes2 = ex2.arrived.take().expect("checked").nodes;
                         let st2 = Stats::of(&nodes2);
                         let m2 = window::measure(&nodes2, &st2, env, &sea_weights, dep_b);
                         let c2 = window::cost(&m2, &sea_weights);
                         let score = c1 + c2 + HOLD_TIEBREAK_PER_H * (wait_h - MIN_BAILOUT_WAIT_H);
-                        Some((nodes2, m2, st2, score))
+                        Some((ex2, nodes2, m2, st2, score))
                     }
                     _ => None,
                 };
@@ -444,9 +509,9 @@ fn try_bailouts<'a>(
             return Err(RouteError::Cancelled);
         }
 
-        let Some((wait_h, dep_b, Some((leg2_nodes, m2, st2, score)))) = evals.into_iter().filter(|e| e.2.is_some()).min_by(|a, b| {
-            let sa = a.2.as_ref().expect("checked").3;
-            let sb = b.2.as_ref().expect("checked").3;
+        let Some((wait_h, dep_b, Some((ex2, leg2_nodes, m2, st2, score)))) = evals.into_iter().filter(|e| e.2.is_some()).min_by(|a, b| {
+            let sa = a.2.as_ref().expect("checked").4;
+            let sb = b.2.as_ref().expect("checked").4;
             sa.total_cmp(&sb)
         }) else {
             notes[bi] = "Standby · continuation from bailout did not reach next stop".into();
@@ -509,6 +574,8 @@ fn try_bailouts<'a>(
         if improves && best.as_ref().is_none_or(|cur| score < cur.score) {
             best = Some(BailoutChoice {
                 bailout: b,
+                ex1,
+                ex2,
                 leg1_nodes,
                 leg2_nodes,
                 arrive_b,
@@ -572,6 +639,7 @@ pub fn explore_route_legs(
     let weights = s.weights.clone().unwrap_or_else(Weights::comfortable);
     let mut leg_depart = depart;
     let mut stitched: Vec<Node> = Vec::new();
+    let mut tree_state = LegTreeState::new();
     let mut stopovers: Vec<StopoverReport> = Vec::new();
     let mut bailout_reports: Vec<BailoutReport> = Vec::new();
     let mut all_arrived = true;
@@ -598,11 +666,20 @@ pub fn explore_route_legs(
             }
         };
 
+        let ex_ref = ex.clone();
         let (mut leg_nodes, mut leg_arrived, stalled, horizon) = extract_leg_nodes(ex, from, to, leg_depart);
         if !leg_arrived {
             last_stalled = stalled;
             last_horizon = horizon;
         }
+        struct UsedBailoutTrees {
+            ex1: Exploration,
+            leg1: Vec<Node>,
+            wait_node: Node,
+            ex2: Exploration,
+            leg2: Vec<Node>,
+        }
+        let mut used_bailout_trees: Option<UsedBailoutTrees> = None;
 
         // Check conditional bailout anchorages on this segment before stitching it in.
         if !leg.bailouts.is_empty() {
@@ -640,11 +717,13 @@ pub fn explore_route_legs(
                         bailout: true,
                     });
 
-                    let mut combined = win.leg1_nodes;
-                    combined.push(stationary_node(win.bailout.pos, win.depart_b));
+                    let wait_node = stationary_node(win.bailout.pos, win.depart_b);
+                    let mut combined = win.leg1_nodes.clone();
+                    combined.push(wait_node.clone());
                     if win.leg2_nodes.len() > 1 {
-                        combined.extend(win.leg2_nodes.into_iter().skip(1));
+                        combined.extend(win.leg2_nodes.iter().skip(1).cloned());
                     }
+                    used_bailout_trees = Some(UsedBailoutTrees { ex1: win.ex1, leg1: win.leg1_nodes, wait_node, ex2: win.ex2, leg2: win.leg2_nodes });
 
                     for (bi, b) in leg.bailouts.iter().enumerate() {
                         if b.pos == win.bailout.pos && b.name == win.bailout.name {
@@ -712,6 +791,14 @@ pub fn explore_route_legs(
                     });
                 }
             }
+        }
+
+        if let Some(bt) = used_bailout_trees {
+            tree_state.append_exploration(&bt.ex1, &bt.leg1);
+            tree_state.push_stationary(bt.wait_node);
+            tree_state.append_exploration(&bt.ex2, &bt.leg2);
+        } else {
+            tree_state.append_exploration(&ex_ref, &leg_nodes);
         }
 
         if stitched.is_empty() {
@@ -796,18 +883,14 @@ pub fn explore_route_legs(
                 bailout: false,
             });
 
-            stitched.push(stationary_node(to, chosen_depart));
+            let wait_node = stationary_node(to, chosen_depart);
+            tree_state.push_stationary(wait_node.clone());
+            stitched.push(wait_node);
             leg_depart = chosen_depart;
         }
     }
 
     let step = Duration::minutes(s.step_minutes.round().max(1.0) as i64);
-    let tree: Vec<TreeNode> = stitched
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(i, node)| TreeNode { node, parent: i.checked_sub(1) })
-        .collect();
     let arrived = if all_arrived {
         let distance_nm = stitched.windows(2).map(|w| w[0].pos.distance_nm(&w[1].pos)).sum();
         let motor_hours = stitched
@@ -822,11 +905,14 @@ pub fn explore_route_legs(
         None
     };
 
-    let (fronts, joins, horizon, stalled) = if arrived.is_some() {
-        (Vec::new(), Vec::new(), None, false)
+    let (tree, fronts, joins, front_times, horizon, stalled) = if arrived.is_some() {
+        (tree_state.tree, tree_state.fronts, tree_state.joins, tree_state.front_times, None, false)
+    } else if tree_state.fronts.is_empty() {
+        let last = tree_state.tree.len().saturating_sub(1);
+        let t = tree_state.tree.last().map_or(depart, |tn| tn.node.time);
+        (tree_state.tree, vec![vec![last]], vec![Vec::new()], vec![t], last_horizon, last_stalled)
     } else {
-        let last = tree.len().saturating_sub(1);
-        (vec![vec![last]], vec![Vec::new()], last_horizon, last_stalled)
+        (tree_state.tree, tree_state.fronts, tree_state.joins, tree_state.front_times, last_horizon, last_stalled)
     };
 
     Ok(Exploration {
@@ -842,6 +928,7 @@ pub fn explore_route_legs(
         horizon,
         stalled,
         nearest: None,
+        front_times,
         stopovers,
         bailouts: bailout_reports,
     })
@@ -903,13 +990,20 @@ mod tests {
         assert!(!ex.stopovers[0].bailout);
         assert_eq!(ex.stopovers[0].extra_hold_hours, 0.0);
         assert!((ex.stopovers[0].stay_max_tws_kn - 12.0).abs() < 1e-6);
-        let res = ex.arrived.expect("multi-leg passage should arrive");
+        let res = ex.arrived.as_ref().expect("multi-leg passage should arrive");
         let stats = Stats::of(&res.nodes);
 
         assert!((stats.anchor_hours - 12.0).abs() < 1e-6, "anchor_hours={}", stats.anchor_hours);
         assert!(stats.hours > stats.anchor_hours, "total hours should exceed wait time");
-        assert!(stats.avg_sog_kn > 3.0, "avg_sog_kn should exclude anchor wait, got {}", stats.avg_sog_kn);
+        assert!((stats.avg_sog_kn) > 3.0, "avg_sog_kn should exclude anchor wait, got {}", stats.avg_sog_kn);
         assert!((stats.mean_tws_kn - 12.0).abs() < 0.5, "mean_tws_kn should exclude calm anchor wait, got {}", stats.mean_tws_kn);
+        assert!(!ex.fronts.is_empty(), "multi-leg route must retain isochrone fronts");
+        assert_eq!(ex.fronts.len(), ex.joins.len());
+        assert_eq!(ex.fronts.len(), ex.front_times.len());
+        assert!(ex.front_times.windows(2).all(|w| w[0] <= w[1]), "front_times must be non-decreasing");
+        let last_front_node = ex.fronts.last().and_then(|f| f.first()).copied().unwrap();
+        let traced = ex.path_to(last_front_node);
+        assert!(traced[0].pos.distance_nm(&start) < 0.5, "path_to on leg 2 front must trace back to start");
     }
 
     #[test]

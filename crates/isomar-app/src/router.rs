@@ -140,6 +140,9 @@ impl RouterPreview {
 
     /// How many fronts the clock has reached.
     pub fn fronts_shown(&self) -> usize {
+        if !self.ex.front_times.is_empty() {
+            return self.ex.front_times.partition_point(|&t| t <= self.t).min(self.ex.fronts.len());
+        }
         let step_ms = self.ex.step.num_milliseconds().max(1);
         (((self.t - self.ex.depart - self.ex.lead).num_milliseconds() / step_ms).max(0) as usize).min(self.ex.fronts.len())
     }
@@ -368,6 +371,7 @@ pub fn replay(app: &Rc<AppState>, route_id: i64) -> bool {
         horizon: (!plan.arrives).then_some(end),
         stalled: false,
         nearest: None,
+        front_times: Vec::new(),
         stopovers: Vec::new(),
         bailouts: Vec::new(),
     };
@@ -435,6 +439,7 @@ pub fn open_history(app: &Rc<AppState>, run_id: i64) -> bool {
         horizon: (!first_arrives).then_some(first_end),
         stalled: false,
         nearest: None,
+        front_times: Vec::new(),
         stopovers: Vec::new(),
         bailouts: Vec::new(),
     };

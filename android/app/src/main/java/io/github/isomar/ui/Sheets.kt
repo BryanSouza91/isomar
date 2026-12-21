@@ -230,6 +230,25 @@ private fun AutoRouteSheet(id: Long) {
 private fun MeteogramSheet(m: MeteogramData) {
     val span = (m.endTs - m.startTs).coerceAtLeast(1L).toDouble()
     val liveCursor = Model.timeline?.let { ((it.now - m.startTs) / span).coerceIn(0.0, 1.0) } ?: m.cursorX
+    val cursorTs = m.startTs + (liveCursor * span).toLong()
+    val nearest = m.points.minByOrNull { kotlin.math.abs(it.x - liveCursor) }
+    val timeLabel = remember(cursorTs) {
+        java.text.SimpleDateFormat("EEE dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(cursorTs * 1000L))
+    }
+    fun cardinal(deg: Double): String {
+        val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+        val norm = ((deg % 360.0) + 360.0) % 360.0
+        return dirs[((norm + 22.5) / 45.0).toInt() % 8]
+    }
+    val readout = buildString {
+        append(timeLabel)
+        nearest?.let { p ->
+            append(" · ${p.tws.toInt()} kn ${cardinal(p.twd)}")
+            p.gust?.let { append(" (G${it.toInt()})") }
+            p.wave?.let { append(" · ${"%.1f".format(it)} m") }
+            if (p.anchored) append(" · At anchor") else if (p.motoring) append(" · Motor ${"%.1f".format(p.sog)} kn") else append(" · ${"%.1f".format(p.sog)} kn · TWA ${p.twa.toInt()}°")
+        }
+    }
     val scrub: (Float, Float) -> Unit = { x, w ->
         val frac = (x / w.coerceAtLeast(1f)).coerceIn(0f, 1f).toDouble()
         val ts = m.startTs + (frac * span).toLong()
@@ -237,18 +256,22 @@ private fun MeteogramSheet(m: MeteogramData) {
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(m.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        Text("Tap or drag the graph to move the boat on the chart.", fontSize = 12.sp, color = c(Tok.textMuted))
+        Text(readout, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c(Tok.text))
+        Text("Tap or drag the graph to move the boat on the chart.", fontSize = 11.sp, color = c(Tok.textMuted))
         val nightCol = c(Tok.costNightBand)
         val borderCol = c(Tok.border)
-        val stopCol = Color(0x2833A68C)
+        val stopCol = Color(0x2E33A68C)
+        val bailoutCol = Color(0x2ED98C2E)
         val cursorCol = Color(0xFFF2CC40)
         val windCol = Color(0xFF3894EB)
         val gustCol = Color(0xFFD9594C)
         val waveCol = Color(0xFF26ADCC)
         val sailCol = Color(0xFF38B86B)
         val motorCol = Color(0xFFEB942E)
+        val anchorCol = Color(0xFF33A68C)
         val limitCol = Color(0xFFE67340)
         val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+        val midDash = PathEffect.dashPathEffect(floatArrayOf(6f, 8f), 0f)
         Canvas(
             Modifier
                 .fillMaxWidth()
@@ -271,7 +294,11 @@ private fun MeteogramSheet(m: MeteogramData) {
             for (i in 0..3) {
                 val y0 = panelTop(i)
                 for (n in m.nights) drawRect(nightCol, Offset((n.from * pw).toFloat(), y0), Size(((n.to - n.from) * pw).toFloat(), ph))
-                for (s in m.stops) drawRect(stopCol, Offset((s.from * pw).toFloat(), y0), Size(((s.to - s.from) * pw).toFloat(), ph))
+                for (s in m.stops) {
+                    val col = if (s.label.startsWith("Bailout")) bailoutCol else stopCol
+                    drawRect(col, Offset((s.from * pw).toFloat(), y0), Size(((s.to - s.from) * pw).toFloat(), ph))
+                }
+                drawLine(borderCol.copy(alpha = 0.5f), Offset(0f, y0 + ph * 0.5f), Offset(pw, y0 + ph * 0.5f), 1f, pathEffect = midDash)
                 drawRect(borderCol, Offset(0f, y0), Size(pw, ph), style = Stroke(1f))
             }
 
@@ -318,11 +345,11 @@ private fun MeteogramSheet(m: MeteogramData) {
                 if (started) drawPath(wPath, waveCol, style = Stroke(2.5f))
             }
 
-            // 3. SOG (sail vs motor)
+            // 3. SOG (sail vs motor vs anchor)
             val y2 = panelTop(2)
             for (i in 1 until m.points.size) {
                 val a = m.points[i - 1]; val b = m.points[i]
-                val col = when { b.anchored -> Color(0xFF33A68C); b.motoring -> motorCol; else -> sailCol }
+                val col = when { b.anchored -> anchorCol; b.motoring -> motorCol; else -> sailCol }
                 drawLine(
                     col,
                     Offset((a.x * pw).toFloat(), y2 + ph * (1f - (a.sog / m.maxSog).toFloat().coerceIn(0f, 1f))),
@@ -335,7 +362,7 @@ private fun MeteogramSheet(m: MeteogramData) {
             val y3 = panelTop(3)
             for (i in 1 until m.points.size) {
                 val a = m.points[i - 1]; val b = m.points[i]
-                if (b.anchored) continue
+                if (a.anchored || b.anchored) continue
                 val col = when { b.twa < 55.0 -> gustCol; b.twa < 150.0 -> sailCol; else -> windCol }
                 drawLine(
                     col,
@@ -349,11 +376,22 @@ private fun MeteogramSheet(m: MeteogramData) {
             val cx = (liveCursor * pw).toFloat()
             drawLine(cursorCol, Offset(cx, 0f), Offset(cx, size.height), 2.5f)
         }
+        if (m.days.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                for (d in m.days) Text(d.label, fontSize = 10.sp, color = c(Tok.textMuted))
+            }
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Wind (0–${m.maxTws.toInt()} kn)", fontSize = 11.sp, color = c(Tok.textMuted))
             Text("Waves (0–${m.maxWave} m)", fontSize = 11.sp, color = c(Tok.textMuted))
             Text("SOG (0–${m.maxSog.toInt()} kn)", fontSize = 11.sp, color = c(Tok.textMuted))
             Text("TWA (0–180°)", fontSize = 11.sp, color = c(Tok.textMuted))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("● Sail", fontSize = 10.sp, color = sailCol)
+            Text("● Motor", fontSize = 10.sp, color = motorCol)
+            Text("● Anchor", fontSize = 10.sp, color = anchorCol)
+            Text("● Bailout", fontSize = 10.sp, color = Color(0xFFD98C2E))
         }
     }
 }

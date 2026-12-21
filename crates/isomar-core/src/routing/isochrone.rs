@@ -551,6 +551,9 @@ pub struct Exploration {
     /// When the search stopped short: the position of the last front
     /// nearest the destination, by water where the land mask knows the way.
     pub nearest: Option<Nearest>,
+    /// Optional per-front timestamps when fronts are stitched across multiple legs
+    /// (empty for uniform single-leg searches using `depart + lead + (k + 1) * step`).
+    pub front_times: Vec<DateTime<Utc>>,
     /// Anchorage stopover reports for multi-leg passages (empty for direct runs).
     pub stopovers: Vec<super::multileg::StopoverReport>,
     /// Bailout refuge reports (both activated and standby) for routes with bailout points.
@@ -1114,7 +1117,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
         })
         .collect();
     let lead = Duration::milliseconds((lead_s * 1000.0) as i64);
-    Ok(Exploration { start, dest, depart, lead, step: Duration::milliseconds((dt_s * 1000.0) as i64), tree, fronts, joins: front_joins, arrived, horizon, stalled, nearest, stopovers: Vec::new(), bailouts: Vec::new() })
+    Ok(Exploration { start, dest, depart, lead, step: Duration::milliseconds((dt_s * 1000.0) as i64), tree, fronts, joins: front_joins, arrived, horizon, stalled, nearest, front_times: Vec::new(), stopovers: Vec::new(), bailouts: Vec::new() })
 }
 
 /// How the ends of the passage are joined to the open water.

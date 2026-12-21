@@ -101,6 +101,45 @@ fn build_from_alt(
             continue;
         }
         let anchored = is_anchor_end;
+        // When an anchored stay ends here, first drop SOG immediately to 0 at arrival time,
+        // then sample weather across the stay so storms passing while anchored appear flat at 0 kn.
+        if is_anchor_end {
+            let arr = &alt.path[i - 1];
+            let sample_anchored = |t: chrono::DateTime<Utc>| {
+                let (mut tws, mut twd) = (arr.tws_kn, arr.twd);
+                let mut gust = None;
+                let mut wave = None;
+                if let Some(e) = env {
+                    if let Some((w_kn, w_dir)) = e.wind(&n.pos, t) {
+                        tws = w_kn;
+                        twd = w_dir;
+                    }
+                    gust = e.gust(&n.pos, t);
+                    wave = e.wave_height(&n.pos, t);
+                }
+                (tws, twd, gust, wave)
+            };
+            let mut push_anchor_pt = |t: chrono::DateTime<Utc>| {
+                let (tws, twd, gust, wave) = sample_anchored(t);
+                if let Some(g) = gust {
+                    max_tws = max_tws.max(g);
+                }
+                max_tws = max_tws.max(tws);
+                if let Some(hs) = wave {
+                    has_waves = true;
+                    max_wave = max_wave.max(hs);
+                }
+                points.push(Point { x: x_of(t), ts: t.timestamp(), tws, twd, gust, wave, sog: 0.0, twa: 0.0, motoring: false, anchored: true });
+            };
+            push_anchor_pt(arr.time);
+            let stay_s = (n.time - arr.time).num_seconds();
+            let step_s = (stay_s / 32).max(3 * 3600);
+            let mut t = arr.time + Duration::seconds(step_s);
+            while t < n.time {
+                push_anchor_pt(t);
+                t += Duration::seconds(step_s);
+            }
+        }
         let mut tws = n.tws_kn;
         let mut twd = n.twd;
         let mut gust = None;
@@ -307,5 +346,19 @@ mod tests {
         assert!((m.stops[0].to - 0.75).abs() < 1e-6);
         assert!(!m.nights.is_empty());
         assert!(m.points.iter().all(|p| (0.0..=1.0).contains(&p.x)));
+
+        // Speed must drop straight to 0 at arrival (t0 + 6h) and stay flat at 0 across the entire anchorage stay (6h..=18h).
+        let arr_ts = (t0 + Duration::hours(6)).timestamp();
+        let dep_ts = (t0 + Duration::hours(18)).timestamp();
+        let at_arr: Vec<&Point> = m.points.iter().filter(|p| p.ts == arr_ts).collect();
+        assert!(at_arr.len() >= 2, "expected arrival speed and immediate 0 kn drop point: {at_arr:?}");
+        assert!((at_arr[0].sog - 6.5).abs() < 1e-6);
+        assert_eq!(at_arr[1].sog, 0.0);
+        assert!(at_arr[1].anchored);
+        for p in m.points.iter().filter(|p| p.ts > arr_ts && p.ts <= dep_ts) {
+            assert_eq!(p.sog, 0.0, "must remain flat at 0 kn while anchored: {p:?}");
+            assert!(p.anchored);
+        }
+        assert!(m.points.iter().any(|p| p.ts > arr_ts && p.ts < dep_ts), "should sample intermediate weather while anchored");
     }
 }
