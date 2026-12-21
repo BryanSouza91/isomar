@@ -351,8 +351,8 @@ pub struct Search {
     pub source: Source,
     pub start: LatLon,
     pub dest: LatLon,
-    /// Intermediate anchorage stopovers with wait times.
-    pub stops: Vec<crate::core::routing::multileg::Stopover>,
+    /// Ordered route legs with planned anchorage stopovers and conditional bailout refuges.
+    pub legs: Vec<crate::core::routing::multileg::LegPlan>,
     pub polar: Arc<Polar>,
     pub settings: Settings,
     pub area: Bounds,
@@ -410,7 +410,8 @@ const MAX_CUTS: usize = 6;
 /// The router's land and shallow-water mask for the passage, and how many land tiles could
 /// not be had. Loads existing depth grids plus cached (or downloadable when `!cached_only`)
 /// global GEBCO/EMODnet tiles and masks cells shallower than `Settings::safety_depth`.
-pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bounds, sea_nm: f64, path: &[LatLon], cached_only: bool) -> (DetailedLand, usize) {
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, extra_detail: &[LatLon], b: Bounds, sea_nm: f64, path: &[LatLon], cached_only: bool) -> (DetailedLand, usize) {
     use rayon::prelude::*;
     // The finest local coast, plus the downloaded land for what it does not
     // reach (a foreign shore inside a local store's bounding box). Both are
@@ -419,9 +420,9 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, b: Bo
     let (tile_land, mut missing_tiles) = crate::tiles::land_polygons(app, b).await;
     polygons.extend(tile_land);
     let res = land_resolution(sea_nm);
-    // The ends get a finer mask, from finer tiles.
+    // The ends and any intermediate stopovers/bailout anchorages get a finer mask, from finer tiles.
     let mut detail = Vec::new();
-    for p in [start, dest] {
+    for p in [start, dest].into_iter().chain(extra_detail.iter().copied()) {
         let db = detail_bounds(p);
         let mut polys = app.land.borrow().as_ref().map(|l| l.polygons_in(&db)).unwrap_or_default();
         let (tile_land, missing) = crate::tiles::detailed_land_polygons(app, db).await;
@@ -499,7 +500,7 @@ pub fn next_preview_id() -> u64 {
 /// and previews what it found. Returns whether the statistics should open at once (`ISOMAR_ROUTER_STATS`).
 pub async fn compute_with(app: &Rc<AppState>, source: NavRoute, search: &Search, depart: chrono::DateTime<Utc>, missing_tiles: usize, progress: Arc<Progress>) -> bool {
     let (start, dest, b) = (search.start, search.dest, search.area);
-    let stops = search.stops.clone();
+    let legs = search.legs.clone();
     let store = ModelWeather::of(&app.weather.borrow(), search.source, &b).unwrap_or_default();
     let (polar, land, settings) = (search.polar.clone(), search.land.clone(), search.settings.clone());
     let p2 = progress.clone();
@@ -535,7 +536,7 @@ pub async fn compute_with(app: &Rc<AppState>, source: NavRoute, search: &Search,
         // weather there either and stops at the edge of the box.
         let env = store.env();
         let env = Bounded { env: env.as_ref(), bounds: b };
-        crate::core::routing::multileg::explore_legs(start, dest, &stops, depart, &polar, &env, land.as_ref(), &settings, Some(&p2))
+        crate::core::routing::multileg::explore_route_legs(&legs, depart, &polar, &env, land.as_ref(), &settings, Some(&p2))
     })
     .await;
     drop(end);
@@ -733,9 +734,25 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     }
     let (start, dest) = (r.points[0].pos, r.points[r.points.len() - 1].pos);
     let stops = crate::core::routing::multileg::stopovers_of(&r);
-    let wait_h = crate::core::routing::multileg::total_max_wait_hours(&stops);
+    let legs = crate::core::routing::multileg::legs_of(&r);
+    let wait_h = crate::core::routing::multileg::total_max_wait_hours(&stops)
+        + crate::core::routing::multileg::extra_bailout_horizon_hours(&legs);
+    let extra_detail: Vec<LatLon> = r.points[1..r.points.len() - 1]
+        .iter()
+        .filter(|p| p.bailout || p.wait_hours.is_some_and(|h| h > 0.0))
+        .map(|p| p.pos)
+        .collect();
     job.detail(&gettext("Finding the way by water"));
-    let (area, sea_nm, path) = passage_area(app, start, dest).await;
+    let (mut area, sea_nm, path) = passage_area(app, start, dest).await;
+    if !extra_detail.is_empty() {
+        let margin = area_margin_deg(sea_nm).min(1.0);
+        for p in &extra_detail {
+            area.min_lon = area.min_lon.min(p.lon - margin);
+            area.max_lon = area.max_lon.max(p.lon + margin);
+            area.min_lat = area.min_lat.max(-80.0).min((p.lat - margin).max(-80.0));
+            area.max_lat = area.max_lat.min(80.0).max((p.lat + margin).min(80.0));
+        }
+    }
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
     let until = req.depart + chrono::Duration::minutes(((passage_hours(sea_nm) + wait_h) * 60.0) as i64);
     let models = forecasts_for(app, job, &models_of(app, &req.sources), &points, area, &[], until, req.depart, &gettext("No route found"), req.cached_only).await;
@@ -750,8 +767,8 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     req.boat.apply(&mut settings);
     settings.weights = Some(app.settings.borrow().weather_window.weights.clone());
     job.detail(&gettext("Preparing the land"));
-    let (land, missing_tiles) = prepare_land(app, start, dest, area, sea_nm, &path, req.cached_only).await;
-    let search = Search { source: models[0], start, dest, stops, polar, settings, area, land: Arc::new(land) };
+    let (land, missing_tiles) = prepare_land(app, start, dest, &extra_detail, area, sea_nm, &path, req.cached_only).await;
+    let search = Search { source: models[0], start, dest, legs, polar, settings, area, land: Arc::new(land) };
 
     let progress = Arc::new(Progress::default());
     follow_search(job, progress.clone());
@@ -769,7 +786,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
 pub async fn compute_models(app: &Rc<AppState>, route: NavRoute, search: &Search, models: &[Source], depart: chrono::DateTime<Utc>, missing_tiles: usize, progress: Arc<Progress>) -> bool {
     use crate::core::routing::compare::{self, CrossCheck};
     let (start, dest, b) = (search.start, search.dest, search.area);
-    let stops = search.stops.clone();
+    let legs = search.legs.clone();
     let stores: Vec<(Source, ModelWeather)> = {
         let w = app.weather.borrow();
         models.iter().filter_map(|m| Some((*m, ModelWeather::of(&w, *m, &b)?))).collect()
@@ -791,7 +808,7 @@ pub async fn compute_models(app: &Rc<AppState>, route: NavRoute, search: &Search
         for (m, store) in &stores {
             let env = store.env();
             let env = Bounded { env: env.as_ref(), bounds: b };
-            match crate::core::routing::multileg::explore_legs(start, dest, &stops, depart, &polar2, &env, land.as_ref(), &settings2, Some(&p2)) {
+            match crate::core::routing::multileg::explore_route_legs(&legs, depart, &polar2, &env, land.as_ref(), &settings2, Some(&p2)) {
                 Ok(ex) => runs.push((*m, ex)),
                 Err(RouteError::Cancelled) => return Err(RouteError::Cancelled),
                 Err(e) => {

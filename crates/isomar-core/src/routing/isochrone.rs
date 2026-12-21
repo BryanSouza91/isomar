@@ -553,6 +553,8 @@ pub struct Exploration {
     pub nearest: Option<Nearest>,
     /// Anchorage stopover reports for multi-leg passages (empty for direct runs).
     pub stopovers: Vec<super::multileg::StopoverReport>,
+    /// Bailout refuge reports (both activated and standby) for routes with bailout points.
+    pub bailouts: Vec<super::multileg::BailoutReport>,
 }
 
 /// The position a search that stopped short got nearest the destination.
@@ -1112,7 +1114,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
         })
         .collect();
     let lead = Duration::milliseconds((lead_s * 1000.0) as i64);
-    Ok(Exploration { start, dest, depart, lead, step: Duration::milliseconds((dt_s * 1000.0) as i64), tree, fronts, joins: front_joins, arrived, horizon, stalled, nearest, stopovers: Vec::new() })
+    Ok(Exploration { start, dest, depart, lead, step: Duration::milliseconds((dt_s * 1000.0) as i64), tree, fronts, joins: front_joins, arrived, horizon, stalled, nearest, stopovers: Vec::new(), bailouts: Vec::new() })
 }
 
 /// How the ends of the passage are joined to the open water.

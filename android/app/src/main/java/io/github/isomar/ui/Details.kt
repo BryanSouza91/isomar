@@ -232,11 +232,14 @@ private fun RouteDetail(id: Long) {
                     val p = points[idx]
                     val waitH = p.num("wait_hours") ?: 0.0
                     val holdH = p.num("max_hold_hours") ?: 0.0
+                    val isBailout = p.bool("bailout") ?: false
                     if (idx > 1) ListDivider()
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(p.str("name"), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                             val label = when {
+                                isBailout && holdH > 0.0 -> "Bailout (up to ${fmtG(holdH)}h)"
+                                isBailout -> "Bailout refuge (36h)"
                                 waitH <= 0.0 -> "Pass through"
                                 holdH > 0.0 -> "Wait ${fmtG(waitH)}h (+${fmtG(holdH)}h hold)"
                                 else -> "Wait ${fmtG(waitH)}h"
@@ -244,27 +247,51 @@ private fun RouteDetail(id: Long) {
                             Text(label, fontSize = 12.sp, color = c(Tok.textMuted))
                         }
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for ((label, hours) in listOf("Pass" to null, "12h" to 12.0, "24h" to 24.0, "36h" to 36.0, "48h" to 48.0, "72h" to 72.0)) {
-                                val active = (hours == null && waitH <= 0.0) || (hours != null && kotlin.math.abs(waitH - hours) < 0.01)
+                            FilterChip(
+                                selected = !isBailout && waitH <= 0.0,
+                                onClick = {
+                                    Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to null, "max_hold_hours" to null, "bailout" to false))
+                                    stamp++
+                                },
+                                label = { Text("Pass", fontSize = 12.sp) },
+                            )
+                            FilterChip(
+                                selected = isBailout,
+                                onClick = {
+                                    Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to null, "max_hold_hours" to if (holdH > 0.0) holdH else null, "bailout" to true))
+                                    stamp++
+                                },
+                                label = { Text("Bailout", fontSize = 12.sp) },
+                            )
+                            for ((label, hours) in listOf("12h" to 12.0, "24h" to 24.0, "36h" to 36.0, "48h" to 48.0, "72h" to 72.0)) {
+                                val active = !isBailout && kotlin.math.abs(waitH - hours) < 0.01
                                 FilterChip(
                                     selected = active,
                                     onClick = {
-                                        Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to hours, "max_hold_hours" to if (hours != null && holdH > 0.0) holdH else null))
+                                        Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to hours, "max_hold_hours" to if (holdH > 0.0) holdH else null, "bailout" to false))
                                         stamp++
                                     },
                                     label = { Text(label, fontSize = 12.sp) },
                                 )
                             }
                         }
-                        if (waitH > 0.0) {
+                        if (isBailout || waitH > 0.0) {
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("Hold:", fontSize = 11.sp, color = c(Tok.textMuted))
-                                for ((label, extra) in listOf("Fixed" to null, "+12h" to 12.0, "+24h" to 24.0, "+48h" to 48.0, "+72h" to 72.0)) {
+                                val holdOptions = if (isBailout) {
+                                    listOf("36h" to null, "12h" to 12.0, "24h" to 24.0, "48h" to 48.0, "72h" to 72.0)
+                                } else {
+                                    listOf("Fixed" to null, "+12h" to 12.0, "+24h" to 24.0, "+48h" to 48.0, "+72h" to 72.0)
+                                }
+                                for ((label, extra) in holdOptions) {
                                     val active = (extra == null && holdH <= 0.0) || (extra != null && kotlin.math.abs(holdH - extra) < 0.01)
                                     FilterChip(
                                         selected = active,
                                         onClick = {
-                                            Model.send("route_point_wait", Model.args("id" to id, "index" to idx, "wait_hours" to waitH, "max_hold_hours" to extra))
+                                            Model.send(
+                                                "route_point_wait",
+                                                Model.args("id" to id, "index" to idx, "wait_hours" to if (isBailout) null else waitH, "max_hold_hours" to extra, "bailout" to isBailout),
+                                            )
                                             stamp++
                                         },
                                         label = { Text(label, fontSize = 12.sp) },

@@ -284,8 +284,8 @@ pub async fn scan_with(app: &Rc<AppState>, search: &Search, deps: Vec<DateTime<U
 /// `scan_with` on `model`'s forecast, the waiting counted from `earliest`.
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_on(app: &Rc<AppState>, search: &Search, model: Source, earliest: DateTime<Utc>, deps: Vec<DateTime<Utc>>, w: Weights, progress: Arc<ScanProgress>) -> Option<Scan> {
-    let (start, dest, b) = (search.start, search.dest, search.area);
-    let stops = search.stops.clone();
+    let b = search.area;
+    let legs = search.legs.clone();
     let store = routing::ModelWeather::of(&app.weather.borrow(), model, &b).unwrap_or_default();
     let (polar, land, settings, p2) = (search.polar.clone(), search.land.clone(), search.settings.clone(), progress);
     let started = std::time::Instant::now();
@@ -298,7 +298,7 @@ pub async fn scan_on(app: &Rc<AppState>, search: &Search, model: Source, earlies
     let result = bg(move || {
         let env = store.env();
         let env = Bounded { env: env.as_ref(), bounds: b };
-        window::scan_legs_since(earliest, start, dest, &stops, &deps, &polar, &env, land.as_ref(), &settings, &w, Some(&p2))
+        window::scan_route_since(earliest, &legs, &deps, &polar, &env, land.as_ref(), &settings, &w, Some(&p2))
     })
     .await;
     isomar_core::log!("weather window: {n} departures in {:.1} s", started.elapsed().as_secs_f64());
@@ -358,10 +358,26 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     }
     let (start, dest) = (r.points[0].pos, r.points[r.points.len() - 1].pos);
     let stops = crate::core::routing::multileg::stopovers_of(&r);
-    let wait_h = crate::core::routing::multileg::total_max_wait_hours(&stops);
+    let legs = crate::core::routing::multileg::legs_of(&r);
+    let wait_h = crate::core::routing::multileg::total_max_wait_hours(&stops)
+        + crate::core::routing::multileg::extra_bailout_horizon_hours(&legs);
+    let extra_detail: Vec<LatLon> = r.points[1..r.points.len() - 1]
+        .iter()
+        .filter(|p| p.bailout || p.wait_hours.is_some_and(|h| h > 0.0))
+        .map(|p| p.pos)
+        .collect();
     let w = req.prefs.weights.clone();
     job.detail(&gettext("Finding the way by water"));
-    let (area, sea_nm, path) = routing::passage_area(app, start, dest).await;
+    let (mut area, sea_nm, path) = routing::passage_area(app, start, dest).await;
+    if !extra_detail.is_empty() {
+        let margin = routing::area_margin_deg(sea_nm).min(1.0);
+        for p in &extra_detail {
+            area.min_lon = area.min_lon.min(p.lon - margin);
+            area.max_lon = area.max_lon.max(p.lon + margin);
+            area.min_lat = area.min_lat.max(-80.0).min((p.lat - margin).max(-80.0));
+            area.max_lat = area.max_lat.min(80.0).max((p.lat + margin).min(80.0));
+        }
+    }
     let points: Vec<LatLon> = r.points.iter().map(|p| p.pos).collect();
     let extra: Vec<Group> = [(w.gusts > 0.0, Group::Gust), (w.waves > 0.0, Group::Waves)].into_iter().filter(|e| e.0).map(|e| e.1).collect();
     let until = req.earliest + Duration::minutes(((req.prefs.days * 24.0 + routing::passage_hours(sea_nm) + wait_h) * 60.0) as i64);
@@ -387,8 +403,8 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     req.boat.apply(&mut settings);
     settings.weights = Some(req.prefs.weights.clone());
     job.detail(&gettext("Preparing the land"));
-    let (land, missing_tiles) = routing::prepare_land(app, start, dest, area, sea_nm, &path, req.cached_only).await;
-    let search = Rc::new(Search { source: models[0], start, dest, stops, polar, settings, area, land: Arc::new(land) });
+    let (land, missing_tiles) = routing::prepare_land(app, start, dest, &extra_detail, area, sea_nm, &path, req.cached_only).await;
+    let search = Rc::new(Search { source: models[0], start, dest, legs, polar, settings, area, land: Arc::new(land) });
 
     // One scan a model, of the same departures, one after the other (each uses every core).
     let progress: Vec<Arc<ScanProgress>> = models.iter().map(|_| Arc::new(ScanProgress::new(deps.len()))).collect();

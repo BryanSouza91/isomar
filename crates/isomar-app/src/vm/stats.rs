@@ -188,7 +188,9 @@ pub fn itinerary_section(alt: &Alternative, stopovers: &[crate::core::routing::m
         if crate::core::routing::multileg::is_anchored_leg(&alt.path[i - 1], &alt.path[i]) {
             let stop = stopovers.get(stop_idx);
             let stop_name = stop.map_or("Anchorage", |s| s.name.as_str());
-            push_leg(&mut rows, leg_idx, &alt.path[leg_start..i], stop_name);
+            let is_bailout = stop.is_some_and(|s| s.bailout);
+            let to_label = if is_bailout { format!("Bailout: {stop_name}") } else { stop_name.to_string() };
+            push_leg(&mut rows, leg_idx, &alt.path[leg_start..i], &to_label);
             leg_idx += 1;
 
             let wait_h = (alt.path[i].time - alt.path[i - 1].time).num_seconds().max(0) as f64 / 3600.0;
@@ -196,7 +198,8 @@ pub fn itinerary_section(alt: &Alternative, stopovers: &[crate::core::routing::m
                 Some(s) => format!("{} at anchor · {}", hours(wait_h), s.reason),
                 None => format!("{} at anchor", hours(wait_h)),
             };
-            rows.push((format!("Stop: {stop_name}"), span(stop_text)));
+            let row_label = if is_bailout { format!("Bailout: {stop_name}") } else { format!("Stop: {stop_name}") };
+            rows.push((row_label, span(stop_text)));
             stop_idx += 1;
             leg_start = i;
         }
@@ -215,12 +218,15 @@ pub fn stopover_section(reports: &[crate::core::routing::multileg::StopoverRepor
     let mut rows = Vec::new();
     for r in reports {
         let total = r.min_wait_hours + r.extra_hold_hours;
-        let stay = if r.extra_hold_hours >= 0.05 {
+        let stay = if r.bailout {
+            format!("{} → {} · {} bailout shelter", local(r.arrive), local(r.depart), hours(total))
+        } else if r.extra_hold_hours >= 0.05 {
             format!("{} → {} · {} ({:.0}h + {:.0}h hold)", local(r.arrive), local(r.depart), hours(total), r.min_wait_hours, r.extra_hold_hours)
         } else {
             format!("{} → {} · {}", local(r.arrive), local(r.depart), hours(total))
         };
-        rows.push((r.name.clone(), span(stay)));
+        let label = if r.bailout { format!("Bailout: {}", r.name) } else { r.name.clone() };
+        rows.push((label, span(stay)));
         rows.push((gettext("Why it waited"), span(r.reason.clone())));
         let mut cond = match r.stay_max_twd {
             Some(twd) => format!("Peak {:.0} kn {}", r.stay_max_tws_kn, cardinal(twd)),
@@ -232,6 +238,32 @@ pub fn stopover_section(reports: &[crate::core::routing::multileg::StopoverRepor
         rows.push((gettext("At anchor"), span(cond)));
     }
     Some(Section { title: gettext("Anchorage stops"), rows })
+}
+
+/// Conditional bailout anchorages (both activated diversions and standby refuges).
+pub fn bailout_section(reports: &[crate::core::routing::multileg::BailoutReport], cols: usize) -> Option<Section> {
+    if reports.is_empty() {
+        return None;
+    }
+    let span = |text: String| vec![text; cols.max(1)];
+    let mut rows = Vec::new();
+    for b in reports {
+        let status = if b.used {
+            match b.closest_time {
+                Some(t) => format!("USED · arrived {} · {}", local(t), b.reason),
+                None => format!("USED · {}", b.reason),
+            }
+        } else {
+            let pass = match (b.closest_time, b.closest_bearing) {
+                (Some(t), Some(brg)) => format!("{} · {:.1} nm at {:03.0}°T", local(t), b.closest_nm, brg),
+                (Some(t), None) => format!("{} · {:.1} nm off", local(t), b.closest_nm),
+                _ => "–".into(),
+            };
+            format!("Standby ({pass}) · {}", b.reason)
+        };
+        rows.push((b.name.clone(), span(status)));
+    }
+    Some(Section { title: gettext("Bailout anchorages"), rows })
 }
 
 /// Compact 3-hourly passage log (start, end, anchorage boundaries, capped at 60 rows).

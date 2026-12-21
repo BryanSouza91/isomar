@@ -43,13 +43,15 @@ pub struct RoutePoint {
     pub arrival_radius_nm: f64,
     /// Optional anchorage wait time at an intermediate stopover, in hours.
     pub wait_hours: Option<f64>,
-    /// Optional maximum extra weather-hold hours at an intermediate anchorage.
+    /// Optional maximum extra weather-hold hours at an intermediate anchorage (or max shelter hold for a bailout).
     pub max_hold_hours: Option<f64>,
+    /// When true on an intermediate point, this anchorage is a conditional bailout refuge rather than a mandatory stop.
+    pub bailout: bool,
 }
 
 impl RoutePoint {
     pub fn new(name: impl Into<String>, pos: LatLon) -> RoutePoint {
-        RoutePoint { name: name.into(), pos, arrival_radius_nm: DEFAULT_ARRIVAL_RADIUS_NM, wait_hours: None, max_hold_hours: None }
+        RoutePoint { name: name.into(), pos, arrival_radius_nm: DEFAULT_ARRIVAL_RADIUS_NM, wait_hours: None, max_hold_hours: None, bailout: false }
     }
 }
 

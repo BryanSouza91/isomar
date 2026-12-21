@@ -167,7 +167,12 @@ fn build_from_alt(
         .iter()
         .map(|s| {
             let total_h = s.min_wait_hours + s.extra_hold_hours;
-            Band { from: x_of(s.arrive), to: x_of(s.depart), label: format!("{} · {:.0}h", s.name, total_h) }
+            let label = if s.bailout {
+                format!("Bailout · {} · {:.0}h", s.name, total_h)
+            } else {
+                format!("{} · {:.0}h", s.name, total_h)
+            };
+            Band { from: x_of(s.arrive), to: x_of(s.depart), label }
         })
         .collect();
 
@@ -293,6 +298,7 @@ mod tests {
             stay_max_tws_kn: 14.0,
             stay_max_twd: Some(315.0),
             stay_max_wave_m: None,
+            bailout: false,
         }];
         let m = build_from_alt("Test".into(), &alt, &stops, t0 + Duration::hours(12), None, 20.0, 2.5, Vec::new()).unwrap();
         assert!((m.cursor_x - 0.5).abs() < 1e-6);

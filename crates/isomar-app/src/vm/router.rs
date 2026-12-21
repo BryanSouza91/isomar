@@ -302,6 +302,9 @@ pub fn stats(app: &AppState) -> Option<(Vec<String>, Vec<crate::vm::stats::Secti
     if let Some(stops) = crate::vm::stats::stopover_section(&p.ex.stopovers, heads.len()) {
         sections.push(stops);
     }
+    if let Some(bailouts) = crate::vm::stats::bailout_section(&p.ex.bailouts, heads.len()) {
+        sections.push(bailouts);
+    }
     if let Some(alt) = p.alts.get(p.selected).or_else(|| p.alts.first()).map(|c| &c.alt)
         && let Some(log) = crate::vm::stats::passage_log_section(alt, heads.len())
     {

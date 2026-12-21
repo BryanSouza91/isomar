@@ -1,9 +1,12 @@
-//! Multi-day passage routing with designated anchorage stopovers and weather-optimized wait holds.
+//! Multi-day passage routing with designated anchorage stopovers, weather-optimized
+//! wait holds, and conditional bailout anchorages.
 //!
-//! Routes leg-by-leg between intermediate stopovers, holds the boat stationary at
-//! each anchorage for at least `wait_hours` (and optionally evaluates extra weather-hold
-//! departures up to `max_hold_hours`), records why it waited and conditions at anchor,
-//! and stitches the full passage into a single [`Exploration`].
+//! Routes leg-by-leg between planned stopovers, holds the boat stationary at each
+//! anchorage for at least `wait_hours` (and optionally evaluates extra weather-hold
+//! departures up to `max_hold_hours`), optionally diverts into intermediate bailout
+//! anchorages only when the direct leg turns severe or fails to arrive, records why
+//! it waited and conditions at anchor, and stitches the full passage into a single
+//! [`Exploration`].
 
 use super::isochrone::{self, Environment, Exploration, Node, Progress, RouteError, RouteResult, Settings, TreeNode};
 use super::land::Land;
@@ -15,11 +18,22 @@ use crate::geo::LatLon;
 use crate::nav::model::Route;
 use chrono::{DateTime, Duration, Utc};
 use rayon::prelude::*;
+use std::sync::atomic::Ordering;
 
 /// Step between candidate extra weather-hold departures at an anchorage, in hours.
 const HOLD_STEP_H: f64 = 6.0;
 /// Small cost tiebreaker per extra hour held so the boat only delays when weather improves.
 const HOLD_TIEBREAK_PER_H: f64 = 0.05;
+/// Default maximum shelter wait window for a bailout anchorage when `max_hold_hours` is unset.
+pub const DEFAULT_BAILOUT_HOLD_H: f64 = 36.0;
+/// Minimum shelter duration considered when ducking into a bailout anchorage.
+const MIN_BAILOUT_WAIT_H: f64 = 6.0;
+/// Cap on extra forecast horizon requested solely for standby bailout anchorages.
+const MAX_BAILOUT_FORECAST_H: f64 = 48.0;
+/// Sustained strong-wind or rough-wave exposure (hours) that triggers evaluating bailouts.
+const BAILOUT_TRIGGER_HOURS: f64 = 2.0;
+/// Extra sea-cost margin required to justify diverting into a bailout when direct still arrives.
+const BAILOUT_DETOUR_PENALTY_H: f64 = 1.0;
 
 /// A designated anchorage stopover along a multi-day route.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +44,30 @@ pub struct Stopover {
     pub max_hold_hours: f64,
 }
 
-/// Summary of an anchorage stay produced by [`explore_legs`].
+/// An optional refuge anchorage evaluated only when the direct leg turns bad or fails.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bailout {
+    pub name: String,
+    pub pos: LatLon,
+    pub max_hold_hours: f64,
+}
+
+impl Bailout {
+    pub fn effective_max_hold_h(&self) -> f64 {
+        if self.max_hold_hours >= HOLD_STEP_H { self.max_hold_hours } else { DEFAULT_BAILOUT_HOLD_H }
+    }
+}
+
+/// One segment between consecutive mandatory points, with any conditional bailouts along it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LegPlan {
+    pub from: LatLon,
+    pub to: LatLon,
+    pub stop_after: Option<Stopover>,
+    pub bailouts: Vec<Bailout>,
+}
+
+/// Summary of an anchorage stay (planned stopover or activated bailout) produced by routing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StopoverReport {
     pub name: String,
@@ -43,9 +80,22 @@ pub struct StopoverReport {
     pub stay_max_tws_kn: f64,
     pub stay_max_twd: Option<f64>,
     pub stay_max_wave_m: Option<f64>,
+    pub bailout: bool,
 }
 
-/// Extracts intermediate waypoints (`1..len-1`) with a positive `wait_hours`.
+/// Status of a conditional bailout anchorage (activated or kept on standby).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BailoutReport {
+    pub name: String,
+    pub pos: LatLon,
+    pub used: bool,
+    pub closest_time: Option<DateTime<Utc>>,
+    pub closest_nm: f64,
+    pub closest_bearing: Option<f64>,
+    pub reason: String,
+}
+
+/// Extracts planned intermediate stopovers (`!bailout && wait_hours > 0`).
 pub fn stopovers_of(route: &Route) -> Vec<Stopover> {
     if route.points.len() < 3 {
         return Vec::new();
@@ -53,6 +103,9 @@ pub fn stopovers_of(route: &Route) -> Vec<Stopover> {
     route.points[1..route.points.len() - 1]
         .iter()
         .filter_map(|p| {
+            if p.bailout {
+                return None;
+            }
             let wait_hours = p.wait_hours.filter(|&h| h > 0.0)?;
             let max_hold_hours = p.max_hold_hours.filter(|&h| h > 0.0).unwrap_or(0.0);
             Some(Stopover { name: p.name.clone(), pos: p.pos, wait_hours, max_hold_hours })
@@ -60,20 +113,90 @@ pub fn stopovers_of(route: &Route) -> Vec<Stopover> {
         .collect()
 }
 
+/// Extracts conditional bailout anchorages (`bailout == true`) from intermediate waypoints.
+pub fn bailouts_of(route: &Route) -> Vec<Bailout> {
+    if route.points.len() < 3 {
+        return Vec::new();
+    }
+    route.points[1..route.points.len() - 1]
+        .iter()
+        .filter(|p| p.bailout)
+        .map(|p| Bailout { name: p.name.clone(), pos: p.pos, max_hold_hours: p.max_hold_hours.filter(|&h| h > 0.0).unwrap_or(0.0) })
+        .collect()
+}
+
+/// Builds the ordered segment plan (mandatory stopovers plus bailouts grouped by segment).
+pub fn legs_of(route: &Route) -> Vec<LegPlan> {
+    if route.points.len() < 2 {
+        return Vec::new();
+    }
+    let start = route.points[0].pos;
+    let dest = route.points[route.points.len() - 1].pos;
+    let mut legs = Vec::new();
+    let mut from = start;
+    let mut bailouts = Vec::new();
+
+    for p in &route.points[1..route.points.len() - 1] {
+        if p.bailout {
+            bailouts.push(Bailout {
+                name: p.name.clone(),
+                pos: p.pos,
+                max_hold_hours: p.max_hold_hours.filter(|&h| h > 0.0).unwrap_or(0.0),
+            });
+        } else if let Some(wait_hours) = p.wait_hours.filter(|&h| h > 0.0) {
+            let max_hold_hours = p.max_hold_hours.filter(|&h| h > 0.0).unwrap_or(0.0);
+            legs.push(LegPlan {
+                from,
+                to: p.pos,
+                stop_after: Some(Stopover { name: p.name.clone(), pos: p.pos, wait_hours, max_hold_hours }),
+                bailouts: std::mem::take(&mut bailouts),
+            });
+            from = p.pos;
+        }
+    }
+    legs.push(LegPlan { from, to: dest, stop_after: None, bailouts });
+    legs
+}
+
+/// Converts a plain stopover list into [`LegPlan`]s with no bailouts.
+pub fn leg_plans_from_stops(start: LatLon, dest: LatLon, stops: &[Stopover]) -> Vec<LegPlan> {
+    let mut legs = Vec::with_capacity(stops.len() + 1);
+    let mut prev = start;
+    for stop in stops {
+        legs.push(LegPlan { from: prev, to: stop.pos, stop_after: Some(stop.clone()), bailouts: Vec::new() });
+        prev = stop.pos;
+    }
+    legs.push(LegPlan { from: prev, to: dest, stop_after: None, bailouts: Vec::new() });
+    legs
+}
+
 /// Total minimum hours spent waiting at anchor across all stopovers.
 pub fn total_wait_hours(stops: &[Stopover]) -> f64 {
     stops.iter().map(|s| s.wait_hours.max(0.0)).sum()
 }
 
-/// Total maximum hours (min wait + weather hold) across all stopovers.
+/// Total maximum hours (min wait + weather hold) across all planned stopovers.
 pub fn total_max_wait_hours(stops: &[Stopover]) -> f64 {
     stops.iter().map(|s| s.wait_hours.max(0.0) + s.max_hold_hours.max(0.0)).sum()
+}
+
+/// Extra forecast horizon to reserve for conditional bailout holds (bounded to avoid bloat).
+pub fn extra_bailout_horizon_hours(legs: &[LegPlan]) -> f64 {
+    legs.iter()
+        .flat_map(|l| &l.bailouts)
+        .map(Bailout::effective_max_hold_h)
+        .fold(0.0, f64::max)
+        .min(MAX_BAILOUT_FORECAST_H)
 }
 
 /// True when the segment `a -> b` represents a stationary wait at an anchorage
 /// (as distinct from `Node::holding`, which waits under way against a foul stream).
 pub fn is_anchored_leg(a: &Node, b: &Node) -> bool {
     b.sog_kn == 0.0 && b.tws_kn == 0.0 && b.current == (0.0, 0.0) && a.pos.distance_nm(&b.pos) < 1e-4
+}
+
+fn cancelled(progress: Option<&Progress>) -> bool {
+    progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed))
 }
 
 /// Samples peak wind speed/direction and wave height at an anchorage during `[from, to]`.
@@ -100,6 +223,21 @@ fn sample_stay(env: &dyn Environment, pos: LatLon, from: DateTime<Utc>, to: Date
     (max_tws, max_twd, max_wave)
 }
 
+/// Finds the closest node on `nodes` to `target`, returning `(time, distance_nm, bearing_to_target)`.
+fn closest_pass(nodes: &[Node], target: LatLon) -> (Option<DateTime<Utc>>, f64, Option<f64>) {
+    let best = nodes
+        .iter()
+        .map(|n| (n, n.pos.distance_nm(&target)))
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    match best {
+        Some((n, nm)) => {
+            let brg = (nm > 0.05).then(|| n.pos.bearing_to(&target));
+            (Some(n.time), nm, brg)
+        }
+        None => (None, 0.0, None),
+    }
+}
+
 /// Explains why the router held extra hours at an anchorage compared to leaving immediately after `min_wait_h`.
 fn explain_hold(min_wait_h: f64, extra_h: f64, base: Option<(&Measures, &Stats)>, chosen: (&Measures, &Stats), w: &Weights) -> String {
     if extra_h < 0.05 {
@@ -109,6 +247,17 @@ fn explain_hold(min_wait_h: f64, extra_h: f64, base: Option<(&Measures, &Stats)>
         return format!("Held +{extra_h:.0}h: immediate departure did not reach next stop");
     };
     let (cm, cs) = chosen;
+    let reasons = compare_reasons((bm, bs), (cm, cs), w);
+    if reasons.is_empty() {
+        format!("Held +{extra_h:.0}h (peak {:.0} kn vs {:.0} kn)", cs.max_tws_kn, bs.max_tws_kn)
+    } else {
+        format!("Held +{extra_h:.0}h: {}", reasons.join("; "))
+    }
+}
+
+fn compare_reasons(base: (&Measures, &Stats), chosen: (&Measures, &Stats), w: &Weights) -> Vec<String> {
+    let (bm, bs) = base;
+    let (cm, _cs) = chosen;
     let mut diffs: Vec<(f64, String)> = Vec::new();
 
     let sw = bm.strong_wind_hours - cm.strong_wind_hours;
@@ -141,12 +290,7 @@ fn explain_hold(min_wait_h: f64, extra_h: f64, base: Option<(&Measures, &Stats)>
     }
 
     diffs.sort_by(|a, b| b.0.total_cmp(&a.0));
-    if diffs.is_empty() {
-        format!("Held +{extra_h:.0}h (peak {:.0} kn vs {:.0} kn)", cs.max_tws_kn, bs.max_tws_kn)
-    } else {
-        let reasons: Vec<String> = diffs.into_iter().take(2).map(|(_, r)| r).collect();
-        format!("Held +{extra_h:.0}h: {}", reasons.join("; "))
-    }
+    diffs.into_iter().take(2).map(|(_, r)| r).collect()
 }
 
 fn leg_settings(base: &Settings, from: LatLon, to: LatLon) -> Settings {
@@ -185,7 +329,202 @@ fn extract_leg_nodes(ex: Exploration, from: LatLon, to: LatLon, leg_depart: Date
     }
 }
 
-/// Routes from `start` to `dest` pausing at each stopover for at least its `wait_hours`
+fn stationary_node(pos: LatLon, time: DateTime<Utc>) -> Node {
+    Node {
+        pos,
+        time,
+        cog: 0.0,
+        sog_kn: 0.0,
+        heading: 0.0,
+        tws_kn: 0.0,
+        twd: 0.0,
+        motoring: false,
+        current: (0.0, 0.0),
+    }
+}
+
+fn needs_bailout(direct_arrived: bool, stats: Option<&Stats>, measures: Option<&Measures>, s: &Settings) -> bool {
+    if !direct_arrived {
+        return true;
+    }
+    let (Some(st), Some(m)) = (stats, measures) else { return false };
+    st.max_tws_kn >= s.max_wind_kn
+        || m.strong_wind_hours >= BAILOUT_TRIGGER_HOURS
+        || m.wave_hours.unwrap_or(0.0) >= BAILOUT_TRIGGER_HOURS
+}
+
+fn combined_sea_metrics(leg1: &Stats, m1: &Measures, leg2: &Stats, m2: &Measures) -> (f64, f64, f64) {
+    let strong_wind_h = m1.strong_wind_hours + m2.strong_wind_hours;
+    let wave_h = m1.wave_hours.unwrap_or(0.0) + m2.wave_hours.unwrap_or(0.0);
+    let max_tws_kn = leg1.max_tws_kn.max(leg2.max_tws_kn);
+    (strong_wind_h, wave_h, max_tws_kn)
+}
+
+struct BailoutChoice<'a> {
+    bailout: &'a Bailout,
+    leg1_nodes: Vec<Node>,
+    leg2_nodes: Vec<Node>,
+    arrive_b: DateTime<Utc>,
+    depart_b: DateTime<Utc>,
+    wait_h: f64,
+    score: f64,
+    reason: String,
+}
+
+/// Evaluates whether diverting into any bailout on `leg` improves over the direct leg.
+#[allow(clippy::too_many_arguments)]
+fn try_bailouts<'a>(
+    leg: &'a LegPlan,
+    leg_depart: DateTime<Utc>,
+    direct_arrived: bool,
+    direct_metrics: Option<(&Measures, &Stats, f64)>,
+    polar: &Polar,
+    env: &dyn Environment,
+    land: &dyn Land,
+    s: &Settings,
+    weights: &Weights,
+    progress: Option<&Progress>,
+) -> Result<(Option<BailoutChoice<'a>>, Vec<String>), RouteError> {
+    let mut sea_weights = weights.clone();
+    sea_weights.waiting = 0.0;
+
+    let mut notes = vec![String::new(); leg.bailouts.len()];
+    let mut best: Option<BailoutChoice<'a>> = None;
+
+    for (bi, b) in leg.bailouts.iter().enumerate() {
+        if cancelled(progress) {
+            return Err(RouteError::Cancelled);
+        }
+        let s1 = leg_settings(s, leg.from, b.pos);
+        let ex1 = match isochrone::explore(leg.from, b.pos, leg_depart, polar, env, land, &s1, progress) {
+            Ok(ex) => ex,
+            Err(RouteError::Cancelled) => return Err(RouteError::Cancelled),
+            Err(_) => {
+                notes[bi] = "Standby · could not route into bailout".into();
+                continue;
+            }
+        };
+        let Some(r1) = ex1.arrived else {
+            notes[bi] = "Standby · could not reach bailout".into();
+            continue;
+        };
+        let leg1_nodes = r1.nodes;
+        let arrive_b = leg1_nodes.last().map_or(leg_depart, |n| n.time);
+        let st1 = Stats::of(&leg1_nodes);
+        let m1 = window::measure(&leg1_nodes, &st1, env, &sea_weights, leg_depart);
+        let c1 = window::cost(&m1, &sea_weights);
+
+        let max_hold = b.effective_max_hold_h();
+        let steps = ((max_hold - MIN_BAILOUT_WAIT_H) / HOLD_STEP_H).floor().max(0.0) as usize;
+        let waits: Vec<f64> = (0..=steps).map(|k| MIN_BAILOUT_WAIT_H + k as f64 * HOLD_STEP_H).collect();
+        let s2 = leg_settings(s, b.pos, leg.to);
+
+        type BailEval = (f64, DateTime<Utc>, Option<(Vec<Node>, Measures, Stats, f64)>);
+        let evals: Vec<BailEval> = waits
+            .par_iter()
+            .map(|&wait_h| {
+                let dep_b = arrive_b + Duration::seconds((wait_h * 3600.0).round() as i64);
+                let res = isochrone::explore(b.pos, leg.to, dep_b, polar, env, land, &s2, progress);
+                let eval = match res {
+                    Ok(ex2) if ex2.arrived.is_some() => {
+                        let nodes2 = ex2.arrived.expect("checked").nodes;
+                        let st2 = Stats::of(&nodes2);
+                        let m2 = window::measure(&nodes2, &st2, env, &sea_weights, dep_b);
+                        let c2 = window::cost(&m2, &sea_weights);
+                        let score = c1 + c2 + HOLD_TIEBREAK_PER_H * (wait_h - MIN_BAILOUT_WAIT_H);
+                        Some((nodes2, m2, st2, score))
+                    }
+                    _ => None,
+                };
+                (wait_h, dep_b, eval)
+            })
+            .collect();
+
+        if cancelled(progress) {
+            return Err(RouteError::Cancelled);
+        }
+
+        let Some((wait_h, dep_b, Some((leg2_nodes, m2, st2, score)))) = evals.into_iter().filter(|e| e.2.is_some()).min_by(|a, b| {
+            let sa = a.2.as_ref().expect("checked").3;
+            let sb = b.2.as_ref().expect("checked").3;
+            sa.total_cmp(&sb)
+        }) else {
+            notes[bi] = "Standby · continuation from bailout did not reach next stop".into();
+            continue;
+        };
+
+        let (cand_sw, cand_wv, cand_tws) = combined_sea_metrics(&st1, &m1, &st2, &m2);
+        let (improves, reason) = match direct_metrics {
+            None => (true, format!("Bailout triggered ({wait_h:.0}h shelter): direct leg did not reach next stop")),
+            Some((dm, dst, d_cost)) => {
+                let d_wv = dm.wave_hours.unwrap_or(0.0);
+                let cuts_hazard = cand_sw + 0.25 < dm.strong_wind_hours || cand_wv + 0.25 < d_wv || cand_tws + 2.0 < dst.max_tws_kn;
+                let lower_cost = (score + BAILOUT_DETOUR_PENALTY_H) < d_cost;
+                if cuts_hazard && lower_cost {
+                    let mut comb_m = Measures {
+                        hours: m1.hours + m2.hours,
+                        upwind_hours: m1.upwind_hours + m2.upwind_hours,
+                        engine_hours: m1.engine_hours + m2.engine_hours,
+                        strong_wind_hours: cand_sw,
+                        gust_hours: match (m1.gust_hours, m2.gust_hours) {
+                            (Some(a), Some(b)) => Some(a + b),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        },
+                        max_gust_kn: match (m1.max_gust_kn, m2.max_gust_kn) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        },
+                        wave_hours: (m1.wave_hours.is_some() || m2.wave_hours.is_some()).then_some(cand_wv),
+                        max_wave_m: match (m1.max_wave_m, m2.max_wave_m) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        },
+                        night_hours: m1.night_hours + m2.night_hours,
+                        dark_endpoints: m1.dark_endpoints + m2.dark_endpoints,
+                        manoeuvres: m1.manoeuvres + m2.manoeuvres,
+                        waiting_hours: 0.0,
+                        hold_hours: m1.hold_hours + m2.hold_hours,
+                        wind_against_tide_hours: m1.wind_against_tide_hours + m2.wind_against_tide_hours,
+                    };
+                    if comb_m.wave_hours.is_none() && dm.wave_hours.is_some() {
+                        comb_m.wave_hours = Some(0.0);
+                    }
+                    let comb_st = Stats { max_tws_kn: cand_tws, ..Stats::default() };
+                    let diffs = compare_reasons((dm, dst), (&comb_m, &comb_st), &sea_weights);
+                    let why = if diffs.is_empty() {
+                        format!("peak {cand_tws:.0} kn vs {:.0} kn direct", dst.max_tws_kn)
+                    } else {
+                        diffs.join("; ")
+                    };
+                    (true, format!("Bailout triggered ({wait_h:.0}h shelter): {why}"))
+                } else {
+                    notes[bi] = format!("Standby · diverting did not improve conditions (direct peak {:.0} kn)", dst.max_tws_kn);
+                    (false, String::new())
+                }
+            }
+        };
+
+        if improves && best.as_ref().is_none_or(|cur| score < cur.score) {
+            best = Some(BailoutChoice {
+                bailout: b,
+                leg1_nodes,
+                leg2_nodes,
+                arrive_b,
+                depart_b: dep_b,
+                wait_h,
+                score,
+                reason,
+            });
+        }
+        let _ = direct_arrived;
+    }
+
+    Ok((best, notes))
+}
+
+/// Routes from `start` to `dest` pausing at each planned stopover for at least its `wait_hours`
 /// and optionally holding up to `max_hold_hours` for better weather on the next leg.
 /// When `stops` is empty, delegates directly to [`isochrone::explore`].
 #[allow(clippy::too_many_arguments)]
@@ -203,26 +542,46 @@ pub fn explore_legs(
     if stops.is_empty() {
         return isochrone::explore(start, dest, depart, polar, env, land, s, progress);
     }
+    let legs = leg_plans_from_stops(start, dest, stops);
+    explore_route_legs(&legs, depart, polar, env, land, s, progress)
+}
 
-    let mut legs: Vec<(LatLon, LatLon, Option<&Stopover>)> = Vec::with_capacity(stops.len() + 1);
-    let mut prev = start;
-    for stop in stops {
-        legs.push((prev, stop.pos, Some(stop)));
-        prev = stop.pos;
+/// Routes an ordered [`LegPlan`] slice, evaluating planned stopover weather holds
+/// and conditional bailout anchorages along each segment.
+#[allow(clippy::too_many_arguments)]
+pub fn explore_route_legs(
+    legs: &[LegPlan],
+    depart: DateTime<Utc>,
+    polar: &Polar,
+    env: &dyn Environment,
+    land: &dyn Land,
+    s: &Settings,
+    progress: Option<&Progress>,
+) -> Result<Exploration, RouteError> {
+    let Some(first_leg) = legs.first() else {
+        return Err(RouteError::InvalidSettings("route has no legs".into()));
+    };
+    let start = first_leg.from;
+    let dest = legs.last().expect("non-empty").to;
+
+    // Fast path: single leg with no stopover and no bailouts.
+    if legs.len() == 1 && first_leg.stop_after.is_none() && first_leg.bailouts.is_empty() {
+        return isochrone::explore(start, dest, depart, polar, env, land, s, progress);
     }
-    legs.push((prev, dest, None));
 
     let weights = s.weights.clone().unwrap_or_else(Weights::comfortable);
     let mut leg_depart = depart;
     let mut stitched: Vec<Node> = Vec::new();
     let mut stopovers: Vec<StopoverReport> = Vec::new();
+    let mut bailout_reports: Vec<BailoutReport> = Vec::new();
     let mut all_arrived = true;
     let mut last_stalled = false;
     let mut last_horizon: Option<DateTime<Utc>> = None;
     let mut precomputed_next: Option<Exploration> = None;
 
     for idx in 0..legs.len() {
-        let (from, to, stop_after) = legs[idx];
+        let leg = &legs[idx];
+        let (from, to) = (leg.from, leg.to);
         let ex = match precomputed_next.take() {
             Some(pre) => pre,
             None => {
@@ -239,10 +598,120 @@ pub fn explore_legs(
             }
         };
 
-        let (leg_nodes, leg_arrived, stalled, horizon) = extract_leg_nodes(ex, from, to, leg_depart);
+        let (mut leg_nodes, mut leg_arrived, stalled, horizon) = extract_leg_nodes(ex, from, to, leg_depart);
         if !leg_arrived {
             last_stalled = stalled;
             last_horizon = horizon;
+        }
+
+        // Check conditional bailout anchorages on this segment before stitching it in.
+        if !leg.bailouts.is_empty() {
+            let mut sea_weights = weights.clone();
+            sea_weights.waiting = 0.0;
+            let (direct_st, direct_m, direct_cost) = if leg_arrived {
+                let st = Stats::of(&leg_nodes);
+                let m = window::measure(&leg_nodes, &st, env, &sea_weights, leg_depart);
+                let c = window::cost(&m, &sea_weights);
+                (Some(st), Some(m), Some(c))
+            } else {
+                (None, None, None)
+            };
+
+            let trigger = needs_bailout(leg_arrived, direct_st.as_ref(), direct_m.as_ref(), s);
+            if trigger {
+                let direct_tuple = match (direct_m.as_ref(), direct_st.as_ref(), direct_cost) {
+                    (Some(m), Some(st), Some(c)) => Some((m, st, c)),
+                    _ => None,
+                };
+                let (chosen, notes) = try_bailouts(leg, leg_depart, leg_arrived, direct_tuple, polar, env, land, s, &weights, progress)?;
+                if let Some(win) = chosen {
+                    let (stay_max_tws_kn, stay_max_twd, stay_max_wave_m) = sample_stay(env, win.bailout.pos, win.arrive_b, win.depart_b);
+                    stopovers.push(StopoverReport {
+                        name: win.bailout.name.clone(),
+                        pos: win.bailout.pos,
+                        arrive: win.arrive_b,
+                        depart: win.depart_b,
+                        min_wait_hours: 0.0,
+                        extra_hold_hours: win.wait_h,
+                        reason: win.reason.clone(),
+                        stay_max_tws_kn,
+                        stay_max_twd,
+                        stay_max_wave_m,
+                        bailout: true,
+                    });
+
+                    let mut combined = win.leg1_nodes;
+                    combined.push(stationary_node(win.bailout.pos, win.depart_b));
+                    if win.leg2_nodes.len() > 1 {
+                        combined.extend(win.leg2_nodes.into_iter().skip(1));
+                    }
+
+                    for (bi, b) in leg.bailouts.iter().enumerate() {
+                        if b.pos == win.bailout.pos && b.name == win.bailout.name {
+                            bailout_reports.push(BailoutReport {
+                                name: b.name.clone(),
+                                pos: b.pos,
+                                used: true,
+                                closest_time: Some(win.arrive_b),
+                                closest_nm: 0.0,
+                                closest_bearing: None,
+                                reason: win.reason.clone(),
+                            });
+                        } else {
+                            let (closest_time, closest_nm, closest_bearing) = closest_pass(&combined, b.pos);
+                            let reason = if notes[bi].is_empty() {
+                                format!("Standby · used {} instead", win.bailout.name)
+                            } else {
+                                notes[bi].clone()
+                            };
+                            bailout_reports.push(BailoutReport {
+                                name: b.name.clone(),
+                                pos: b.pos,
+                                used: false,
+                                closest_time,
+                                closest_nm,
+                                closest_bearing,
+                                reason,
+                            });
+                        }
+                    }
+
+                    leg_nodes = combined;
+                    leg_arrived = true;
+                } else {
+                    for (bi, b) in leg.bailouts.iter().enumerate() {
+                        let (closest_time, closest_nm, closest_bearing) = closest_pass(&leg_nodes, b.pos);
+                        let reason = if notes[bi].is_empty() {
+                            "Standby · diverting did not improve conditions".into()
+                        } else {
+                            notes[bi].clone()
+                        };
+                        bailout_reports.push(BailoutReport {
+                            name: b.name.clone(),
+                            pos: b.pos,
+                            used: false,
+                            closest_time,
+                            closest_nm,
+                            closest_bearing,
+                            reason,
+                        });
+                    }
+                }
+            } else {
+                let peak = direct_st.as_ref().map_or(0.0, |st| st.max_tws_kn);
+                for b in &leg.bailouts {
+                    let (closest_time, closest_nm, closest_bearing) = closest_pass(&leg_nodes, b.pos);
+                    bailout_reports.push(BailoutReport {
+                        name: b.name.clone(),
+                        pos: b.pos,
+                        used: false,
+                        closest_time,
+                        closest_nm,
+                        closest_bearing,
+                        reason: format!("Standby · within limits (leg peak {peak:.0} kn)"),
+                    });
+                }
+            }
         }
 
         if stitched.is_empty() {
@@ -256,13 +725,14 @@ pub fn explore_legs(
             break;
         }
 
-        if let Some(stop) = stop_after {
+        if let Some(stop) = &leg.stop_after {
             let arrive = stitched.last().map_or(leg_depart, |n| n.time);
             let min_wait_h = stop.wait_hours.max(0.0);
             let base_depart = arrive + Duration::seconds((min_wait_h * 3600.0).round() as i64);
 
             let (chosen_depart, extra_h, reason) = if stop.max_hold_hours >= HOLD_STEP_H && idx + 1 < legs.len() {
-                let (next_from, next_to, _) = legs[idx + 1];
+                let next_leg = &legs[idx + 1];
+                let (next_from, next_to) = (next_leg.from, next_leg.to);
                 let next_s = leg_settings(s, next_from, next_to);
                 let steps = (stop.max_hold_hours / HOLD_STEP_H).floor() as usize;
                 let offsets: Vec<f64> = (0..=steps).map(|k| k as f64 * HOLD_STEP_H).collect();
@@ -323,19 +793,10 @@ pub fn explore_legs(
                 stay_max_tws_kn,
                 stay_max_twd,
                 stay_max_wave_m,
+                bailout: false,
             });
 
-            stitched.push(Node {
-                pos: to,
-                time: chosen_depart,
-                cog: 0.0,
-                sog_kn: 0.0,
-                heading: 0.0,
-                tws_kn: 0.0,
-                twd: 0.0,
-                motoring: false,
-                current: (0.0, 0.0),
-            });
+            stitched.push(stationary_node(to, chosen_depart));
             leg_depart = chosen_depart;
         }
     }
@@ -382,12 +843,14 @@ pub fn explore_legs(
         stalled,
         nearest: None,
         stopovers,
+        bailouts: bailout_reports,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nav::model::RoutePoint;
     use crate::routing::isochrone::ConstantWind;
     use crate::routing::land::NoLand;
     use chrono::TimeZone;
@@ -421,6 +884,7 @@ mod tests {
         assert_eq!(d.nodes.len(), m.nodes.len());
         assert_eq!(d.arrival, m.arrival);
         assert!(multi.stopovers.is_empty());
+        assert!(multi.bailouts.is_empty());
     }
 
     #[test]
@@ -436,6 +900,7 @@ mod tests {
 
         let ex = explore_legs(start, dest, &stops, t0, &polar, &env, &NoLand, &s, None).unwrap();
         assert_eq!(ex.stopovers.len(), 1);
+        assert!(!ex.stopovers[0].bailout);
         assert_eq!(ex.stopovers[0].extra_hold_hours, 0.0);
         assert!((ex.stopovers[0].stay_max_tws_kn - 12.0).abs() < 1e-6);
         let res = ex.arrived.expect("multi-leg passage should arrive");
@@ -465,5 +930,132 @@ mod tests {
         assert!(report.reason.contains("Held +"), "reason should explain hold: {}", report.reason);
         assert!(report.stay_max_tws_kn >= 29.0, "stay should record gale wind, got {}", report.stay_max_tws_kn);
         assert!(ex.arrived.is_some());
+    }
+
+    #[test]
+    fn bailout_stays_on_standby_in_fair_weather_and_records_closest_pass() {
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+        let start = LatLon::new(24.0, -110.0);
+        let refuge = LatLon::new(24.1, -109.7);
+        let dest = LatLon::new(24.0, -109.4);
+        let legs = vec![LegPlan {
+            from: start,
+            to: dest,
+            stop_after: None,
+            bailouts: vec![Bailout { name: "Refuge Cove".into(), pos: refuge, max_hold_hours: 24.0 }],
+        }];
+        let polar = Polar::generic_cruiser();
+        let env = ConstantWind { kn: 12.0, from: 0.0 };
+        let s = Settings { step_minutes: 30.0, weights: Some(Weights::comfortable()), ..Settings::default() };
+
+        let ex = explore_route_legs(&legs, t0, &polar, &env, &NoLand, &s, None).unwrap();
+        assert!(ex.arrived.is_some());
+        assert!(ex.stopovers.is_empty(), "fair weather must skip bailout");
+        assert_eq!(ex.bailouts.len(), 1);
+        assert!(!ex.bailouts[0].used);
+        assert!(ex.bailouts[0].closest_time.is_some());
+        assert!(ex.bailouts[0].closest_nm > 1.0 && ex.bailouts[0].closest_nm < 10.0, "closest_nm={}", ex.bailouts[0].closest_nm);
+        assert!(ex.bailouts[0].closest_bearing.is_some());
+        assert!(ex.bailouts[0].reason.contains("within limits"), "{}", ex.bailouts[0].reason);
+    }
+
+    #[test]
+    fn bailout_activates_during_passing_gale_and_shelters_until_calm() {
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+        let start = LatLon::new(24.0, -110.0);
+        let refuge = LatLon::new(24.02, -109.85);
+        let dest = LatLon::new(24.0, -109.1);
+        // Gale hits for 18h (so direct 54nm leg spends >2h in 30kn), then clears to 12kn.
+        let env = PassingGale { calm_at: t0 + Duration::hours(18) };
+        let legs = vec![LegPlan {
+            from: start,
+            to: dest,
+            stop_after: None,
+            bailouts: vec![Bailout { name: "Tortugas".into(), pos: refuge, max_hold_hours: 30.0 }],
+        }];
+        let polar = Polar::generic_cruiser();
+        let s = Settings { step_minutes: 30.0, weights: Some(Weights::comfortable()), ..Settings::default() };
+
+        let ex = explore_route_legs(&legs, t0, &polar, &env, &NoLand, &s, None).unwrap();
+        assert!(ex.arrived.is_some());
+        assert_eq!(ex.stopovers.len(), 1, "bailout should appear as activated stopover");
+        assert!(ex.stopovers[0].bailout);
+        assert!(ex.stopovers[0].extra_hold_hours >= 12.0, "hold={}", ex.stopovers[0].extra_hold_hours);
+        assert_eq!(ex.bailouts.len(), 1);
+        assert!(ex.bailouts[0].used);
+        assert!(ex.bailouts[0].reason.contains("Bailout triggered"), "{}", ex.bailouts[0].reason);
+        let stats = Stats::of(&ex.arrived.unwrap().nodes);
+        assert!(stats.anchor_hours >= 12.0, "anchor_hours={}", stats.anchor_hours);
+    }
+
+    #[test]
+    fn legs_of_groups_bailouts_between_planned_stops() {
+        let mut r = Route::new("Baja");
+        let mut b1 = RoutePoint::new("B1", LatLon::new(24.0, -109.8));
+        b1.bailout = true;
+        let mut s1 = RoutePoint::new("S1", LatLon::new(24.0, -109.5));
+        s1.wait_hours = Some(12.0);
+        let mut b2 = RoutePoint::new("B2", LatLon::new(24.0, -109.2));
+        b2.bailout = true;
+        r.points = vec![
+            RoutePoint::new("Start", LatLon::new(24.0, -110.0)),
+            b1,
+            RoutePoint::new("Pass", LatLon::new(24.0, -109.6)),
+            s1,
+            b2,
+            RoutePoint::new("Dest", LatLon::new(24.0, -109.0)),
+        ];
+        let legs = legs_of(&r);
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].bailouts.len(), 1);
+        assert_eq!(legs[0].bailouts[0].name, "B1");
+        assert_eq!(legs[0].stop_after.as_ref().unwrap().name, "S1");
+        assert_eq!(legs[1].bailouts.len(), 1);
+        assert_eq!(legs[1].bailouts[0].name, "B2");
+        assert!(legs[1].stop_after.is_none());
+        assert_eq!(stopovers_of(&r).len(), 1);
+        assert_eq!(bailouts_of(&r).len(), 2);
+    }
+
+    #[test]
+    fn bailout_activates_when_direct_leg_cannot_pass_gale() {
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
+        let start = LatLon::new(24.0, -110.0);
+        let refuge = LatLon::new(24.0, -109.97);
+        let dest = LatLon::new(24.0, -109.5);
+        // Fair 12 kn for 1h (reachable refuge ~1.8 nm away), then 30 kn gale for 12h (blocks direct leg when max_wind_kn = 25), then 12 kn again.
+        let env = SquallLine { gale_start: t0 + Duration::hours(1), gale_end: t0 + Duration::hours(13) };
+        let legs = vec![LegPlan {
+            from: start,
+            to: dest,
+            stop_after: None,
+            bailouts: vec![Bailout { name: "Lee Bay".into(), pos: refuge, max_hold_hours: 24.0 }],
+        }];
+        let polar = Polar::generic_cruiser();
+        let s = Settings { step_minutes: 30.0, max_wind_kn: 25.0, weights: Some(Weights::comfortable()), ..Settings::default() };
+
+        // Ensure direct leg stalls, while refuge is reachable before the gale hits.
+        let direct = isochrone::explore(start, dest, t0, &polar, &env, &NoLand, &s, None).unwrap();
+        assert!(direct.arrived.is_none(), "direct leg should be blocked by gale");
+
+        let ex = explore_route_legs(&legs, t0, &polar, &env, &NoLand, &s, None).unwrap();
+        assert!(ex.arrived.is_some(), "bailout + shelter should reach destination");
+        assert_eq!(ex.stopovers.len(), 1);
+        assert!(ex.stopovers[0].bailout);
+        assert_eq!(ex.bailouts.len(), 1);
+        assert!(ex.bailouts[0].used);
+        assert!(ex.bailouts[0].reason.contains("did not reach next stop"), "{}", ex.bailouts[0].reason);
+    }
+
+    /// Fair 12 kn for the first hour (enough to duck into a nearby refuge), then a 30 kn gale until +12h, then 12 kn again.
+    struct SquallLine {
+        gale_start: DateTime<Utc>,
+        gale_end: DateTime<Utc>,
+    }
+
+    impl Environment for SquallLine {
+        fn wind(&self, _pos: &LatLon, t: DateTime<Utc>) -> Option<(f64, f64)> {
+            if t >= self.gale_start && t < self.gale_end { Some((30.0, 0.0)) } else { Some((12.0, 0.0)) }
+        }
     }
 }

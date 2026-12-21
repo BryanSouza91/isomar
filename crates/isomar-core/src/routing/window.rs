@@ -491,6 +491,24 @@ pub fn scan_legs_since(
     w: &Weights,
     progress: Option<&ScanProgress>,
 ) -> Result<Scan, RouteError> {
+    let legs = super::multileg::leg_plans_from_stops(start, dest, stops);
+    scan_route_since(earliest, &legs, departures, polar, env, land, s, w, progress)
+}
+
+/// Like [`scan_since`], routing each candidate departure through ordered `legs`
+/// (planned stopovers with weather holds plus optional conditional bailout anchorages).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_route_since(
+    earliest: DateTime<Utc>,
+    legs: &[super::multileg::LegPlan],
+    departures: &[DateTime<Utc>],
+    polar: &Polar,
+    env: &dyn Environment,
+    land: &dyn Land,
+    s: &Settings,
+    w: &Weights,
+    progress: Option<&ScanProgress>,
+) -> Result<Scan, RouteError> {
     let own;
     let progress = match progress {
         Some(p) => p,
@@ -500,7 +518,7 @@ pub fn scan_legs_since(
         }
     };
     assert_eq!(progress.total(), departures.len(), "one progress per departure");
-    if departures.is_empty() {
+    if departures.is_empty() || legs.is_empty() {
         return Ok(Scan { candidates: Vec::new(), weights: w.clone(), kept: Vec::new() });
     }
     // The cheapest searches so far, by cost; the others are dropped as soon as they are costed.
@@ -520,7 +538,7 @@ pub fn scan_legs_since(
             let result = if progress.cancelled() {
                 Err(Failure::Route(RouteError::Cancelled))
             } else {
-                match super::multileg::explore_legs(start, dest, stops, depart, polar, env, land, s, Some(&progress.runs[i])) {
+                match super::multileg::explore_route_legs(legs, depart, polar, env, land, s, Some(&progress.runs[i])) {
                     Ok(ex) => {
                         let passage = passage_of(&ex, env, w, earliest);
                         if let Ok(p) = &passage {

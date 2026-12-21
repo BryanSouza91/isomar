@@ -66,7 +66,7 @@ fn route_json(app: &AppState, id: i64) -> Value {
         "ensemble": flows::ensemble::lines(app, id),
         "departure": r.departure.map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default(),
         "visible": r.visible,
-        "points": r.points.iter().map(|p| json!({ "name": p.name, "position": crate::text::position_text(&p.pos), "wait_hours": p.wait_hours, "max_hold_hours": p.max_hold_hours })).collect::<Vec<_>>(),
+        "points": r.points.iter().map(|p| json!({ "name": p.name, "position": crate::text::position_text(&p.pos), "wait_hours": p.wait_hours, "max_hold_hours": p.max_hold_hours, "bailout": p.bailout })).collect::<Vec<_>>(),
         "legs": legs, "distance_nm": crate::core::nav::calc::total_distance_nm(r),
         "chips": vm::passage::points_and_distance(r.points.len(), crate::core::nav::calc::total_distance_nm(r)),
     })
@@ -192,8 +192,17 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
         "route_point_wait" => {
             let id = i(args, "id");
             let index = args.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let wait = args.get("wait_hours").and_then(|v| v.as_f64()).filter(|&h| h > 0.0);
-            let max_hold = wait.and_then(|_| args.get("max_hold_hours").and_then(|v| v.as_f64()).filter(|&h| h > 0.0));
+            let bailout = args.get("bailout").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait = if bailout {
+                None
+            } else {
+                args.get("wait_hours").and_then(|v| v.as_f64()).filter(|&h| h > 0.0)
+            };
+            let max_hold = if bailout || wait.is_some() {
+                args.get("max_hold_hours").and_then(|v| v.as_f64()).filter(|&h| h > 0.0)
+            } else {
+                None
+            };
             let r = app.session.borrow().routes.iter().find(|r| r.id == id).cloned();
             let Some(mut r) = r else { return Some(Value::Null) };
             if index == 0 || index + 1 >= r.points.len() {
@@ -201,6 +210,7 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             }
             r.points[index].wait_hours = wait;
             r.points[index].max_hold_hours = max_hold;
+            r.points[index].bailout = bailout;
             let res = app.session.borrow_mut().save_route(&r);
             app.refresh();
             match res {

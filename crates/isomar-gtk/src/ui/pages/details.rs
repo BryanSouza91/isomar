@@ -171,37 +171,78 @@ pub fn route(app: &Rc<AppState>, id: i64) -> Option<adw::NavigationPage> {
     if !weather_route && pts.len() >= 3 {
         let stops = adw::PreferencesGroup::builder()
             .title(gettext("Anchorage stops"))
-            .description(gettext("Set a wait time (> 0 h) on intermediate waypoints to plan multi-day anchorage stopovers."))
+            .description(gettext("Set a wait time on intermediate waypoints for planned stopovers, or mark them as bailout refuges used only in rough weather."))
             .build();
         for (idx, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+            let name = str_of(p, "name");
+            let is_bailout = p.get("bailout").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let bailout_row = adw::SwitchRow::builder()
+                .title(format!("{name} — {}", gettext("bailout refuge")))
+                .subtitle(gettext("Skip in fair weather; divert only if the leg turns rough or fails"))
+                .active(is_bailout)
+                .build();
+
             let wait_row = adw::SpinRow::with_range(0.0, 168.0, 1.0);
-            wait_row.set_title(&str_of(p, "name"));
+            wait_row.set_title(&name);
             wait_row.set_subtitle(&gettext("Min wait hours (0 = pass through)"));
             wait_row.set_digits(0);
             wait_row.set_value(p.get("wait_hours").and_then(|v| v.as_f64()).unwrap_or(0.0));
+            wait_row.set_sensitive(!is_bailout);
 
             let hold_row = adw::SpinRow::with_range(0.0, 96.0, 6.0);
-            hold_row.set_title(&format!("{} — {}", str_of(p, "name"), gettext("weather hold")));
-            hold_row.set_subtitle(&gettext("Max extra hours to wait for better weather"));
+            hold_row.set_title(&format!("{name} — {}", gettext("weather hold")));
+            hold_row.set_subtitle(&if is_bailout {
+                gettext("Max shelter hold hours (0 = 36 h default)")
+            } else {
+                gettext("Max extra hours to wait for better weather")
+            });
             hold_row.set_digits(0);
             hold_row.set_value(p.get("max_hold_hours").and_then(|v| v.as_f64()).unwrap_or(0.0));
 
-            let (app1, hold_ref) = (app.clone(), hold_row.clone());
-            wait_row.connect_value_notify(move |r| {
-                let v = r.value();
-                let h = hold_ref.value();
-                let wait = if v > 0.0 { json!(v) } else { json!(null) };
-                let hold = if v > 0.0 && h > 0.0 { json!(h) } else { json!(null) };
-                let _ = call(&app1, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait, "max_hold_hours": hold }));
-            });
-            let (app2, wait_ref) = (app.clone(), wait_row.clone());
-            hold_row.connect_value_notify(move |r| {
-                let v = wait_ref.value();
-                let h = r.value();
-                let wait = if v > 0.0 { json!(v) } else { json!(null) };
-                let hold = if v > 0.0 && h > 0.0 { json!(h) } else { json!(null) };
-                let _ = call(&app2, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait, "max_hold_hours": hold }));
-            });
+            let updating = Rc::new(std::cell::Cell::new(false));
+            let send = {
+                let (app, wait_ref, hold_ref, bail_ref, updating) = (app.clone(), wait_row.clone(), hold_row.clone(), bailout_row.clone(), updating.clone());
+                Rc::new(move || {
+                    if updating.get() {
+                        return;
+                    }
+                    let b = bail_ref.is_active();
+                    let v = wait_ref.value();
+                    let h = hold_ref.value();
+                    let wait = if !b && v > 0.0 { json!(v) } else { json!(null) };
+                    let hold = if (b || v > 0.0) && h > 0.0 { json!(h) } else { json!(null) };
+                    let _ = call(&app, "route_point_wait", json!({ "id": id, "index": idx, "wait_hours": wait, "max_hold_hours": hold, "bailout": b }));
+                })
+            };
+
+            {
+                let (send, wait_ref, hold_ref, updating) = (send.clone(), wait_row.clone(), hold_row.clone(), updating.clone());
+                bailout_row.connect_active_notify(move |sw| {
+                    let b = sw.is_active();
+                    updating.set(true);
+                    wait_ref.set_sensitive(!b);
+                    if b {
+                        wait_ref.set_value(0.0);
+                    }
+                    hold_ref.set_subtitle(&if b {
+                        gettext("Max shelter hold hours (0 = 36 h default)")
+                    } else {
+                        gettext("Max extra hours to wait for better weather")
+                    });
+                    updating.set(false);
+                    send();
+                });
+            }
+            {
+                let send = send.clone();
+                wait_row.connect_value_notify(move |_| send());
+            }
+            {
+                let send = send.clone();
+                hold_row.connect_value_notify(move |_| send());
+            }
+            stops.add(&bailout_row);
             stops.add(&wait_row);
             stops.add(&hold_row);
         }

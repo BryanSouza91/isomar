@@ -363,7 +363,7 @@ mod tests {
             source: Source::Gfs,
             start: LatLon::new(24.1, -110.3),
             dest,
-            stops: Vec::new(),
+            legs: Vec::new(),
             polar: Arc::new(Polar::generic_cruiser()),
             settings: Settings::default(),
             area,

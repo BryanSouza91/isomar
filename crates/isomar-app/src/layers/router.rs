@@ -216,21 +216,39 @@ impl Layer for RouterLayer {
                     ctx.overlay.request(LabelRequest::new(priority::SELECTED, text, Place::Around { x: hx, y: hy, r: 11.0 }, colour));
                 }
             }
-            // Anchorage stopovers: a double ring and the stop name with its wait duration.
+            // Anchorage stopovers (planned or activated bailout) and standby bailout refuges.
             if chosen {
                 for stop in ex.stopovers.iter().filter(|s| s.arrive <= p.t) {
                     let (sx, sy) = ctx.vi.to_screen(&stop.pos);
+                    let ring_col = if stop.bailout { Token::Warning } else { colour };
                     cr.new_path();
                     cr.arc(sx, sy, 6.0, 0.0, std::f64::consts::TAU);
-                    stroke_haloed(cr, pal, colour, tokens::STROKE_ROUTE);
+                    stroke_haloed(cr, pal, ring_col, tokens::STROKE_ROUTE);
                     cr.new_path();
                     cr.arc(sx, sy, 10.0, 0.0, std::f64::consts::TAU);
-                    stroke_haloed(cr, pal, colour, 1.2);
+                    stroke_haloed(cr, pal, ring_col, 1.2);
                     cr.new_path();
                     ctx.overlay.reserve(sx, sy, 12.0);
                     let total_h = stop.min_wait_hours + stop.extra_hold_hours;
-                    let text = format!("{} · {}", stop.name, crate::core::nav::calc::format_duration(chrono::Duration::seconds((total_h * 3600.0).round() as i64)));
-                    ctx.overlay.request(LabelRequest::new(priority::SELECTED, text, Place::Around { x: sx, y: sy, r: 12.0 }, colour));
+                    let dur = crate::core::nav::calc::format_duration(chrono::Duration::seconds((total_h * 3600.0).round() as i64));
+                    let text = if stop.bailout {
+                        format!("Bailout: {} · {dur}", stop.name)
+                    } else {
+                        format!("{} · {dur}", stop.name)
+                    };
+                    ctx.overlay.request(LabelRequest::new(priority::SELECTED, text, Place::Around { x: sx, y: sy, r: 12.0 }, ring_col));
+                }
+                for b in ex.bailouts.iter().filter(|b| !b.used) {
+                    let (bx, by) = ctx.vi.to_screen(&b.pos);
+                    cr.new_path();
+                    cr.set_dash(&[3.0, 3.0], 0.0);
+                    cr.arc(bx, by, 7.0, 0.0, std::f64::consts::TAU);
+                    stroke_haloed(cr, pal, Token::Warning, 1.4);
+                    cr.set_dash(&[], 0.0);
+                    cr.new_path();
+                    ctx.overlay.reserve(bx, by, 9.0);
+                    let text = format!("{} (bailout · {:.1} nm)", b.name, b.closest_nm);
+                    ctx.overlay.request(LabelRequest::new(priority::SELECTED, text, Place::Around { x: bx, y: by, r: 10.0 }, Token::Warning));
                 }
             }
             // A small hull at the clock, to the heading of the track.
@@ -350,6 +368,7 @@ fn draw_boat_hud(
         let elapsed_h = (p.t - prev.time).num_seconds().max(0) as f64 / 3600.0;
         let total_h = (next.time - prev.time).num_seconds().max(1) as f64 / 3600.0;
         match stop {
+            Some(s) if s.bailout => format!("{time_str} ({light}) · Bailout · {} ({elapsed_h:.0}/{total_h:.0}h)", s.name),
             Some(s) => format!("{time_str} ({light}) · At anchor · {} ({elapsed_h:.0}/{total_h:.0}h)", s.name),
             None => format!("{time_str} ({light}) · At anchor ({elapsed_h:.0}/{total_h:.0}h)"),
         }
