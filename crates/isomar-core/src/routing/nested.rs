@@ -96,6 +96,48 @@ impl Environment for NestedEnv<'_> {
             _ => None,
         }
     }
+
+    fn at(&self, t: DateTime<Utc>) -> Box<dyn super::isochrone::StepEnv + '_> {
+        Box::new(NestedStep { env: self, inner: self.inner.at(t), outer: self.outer.at(t), t })
+    }
+}
+
+struct NestedStep<'a> {
+    env: &'a NestedEnv<'a>,
+    inner: Box<dyn super::isochrone::StepEnv + 'a>,
+    outer: Box<dyn super::isochrone::StepEnv + 'a>,
+    t: DateTime<Utc>,
+}
+
+impl super::isochrone::StepEnv for NestedStep<'_> {
+    fn wind(&self, p: &LatLon) -> Option<(f64, f64)> {
+        let (i, o) = (self.inner.wind(p), self.outer.wind(p));
+        let w = self.env.weight(p, self.t);
+        match (i, o) {
+            (Some(i), Some(o)) if w > 0.0 && w < 1.0 => {
+                let ((iu, iv), (ou, ov)) = (wind_uv(i.0, i.1), wind_uv(o.0, o.1));
+                Some(wind_from_uv(iu * w + ou * (1.0 - w), iv * w + ov * (1.0 - w)))
+            }
+            (Some(i), _) if w >= 1.0 => Some(i),
+            (Some(i), None) if w > 0.0 => Some(i),
+            (_, o) => o,
+        }
+    }
+    fn has_wind(&self, p: &LatLon) -> bool {
+        self.outer.has_wind(p) || (self.env.weight(p, self.t) > 0.0 && self.inner.has_wind(p))
+    }
+    fn current(&self, p: &LatLon) -> Option<(f64, f64)> {
+        let (i, o) = (self.inner.current(p), self.outer.current(p));
+        let e = self.env.blend(p, self.t, i.map(|c| c.0), o.map(|c| c.0))?;
+        let n = self.env.blend(p, self.t, i.map(|c| c.1), o.map(|c| c.1))?;
+        Some((e, n))
+    }
+    fn wave_height(&self, p: &LatLon) -> Option<f64> {
+        self.env.blend(p, self.t, self.inner.wave_height(p), self.outer.wave_height(p))
+    }
+    fn gust(&self, p: &LatLon) -> Option<f64> {
+        self.env.blend(p, self.t, self.inner.gust(p), self.outer.gust(p))
+    }
 }
 
 #[cfg(test)]

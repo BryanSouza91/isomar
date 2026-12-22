@@ -25,6 +25,58 @@ pub struct WeatherStore {
     fields: BTreeMap<Param, Vec<Series>>,
 }
 
+/// Pre-resolved time brackets of a [`WeatherStore`] at a single timestamp.
+pub struct WeatherSlice<'a> {
+    wind_u: Vec<(&'a Grid, &'a Grid, f32)>,
+    wind_v: Vec<(&'a Grid, &'a Grid, f32)>,
+    current_u: Vec<(&'a Grid, &'a Grid, f32)>,
+    current_v: Vec<(&'a Grid, &'a Grid, f32)>,
+    wave_height: Vec<(&'a Grid, &'a Grid, f32)>,
+    gust: Vec<(&'a Grid, &'a Grid, f32)>,
+}
+
+impl WeatherSlice<'_> {
+    #[inline]
+    fn sample_slice(slice: &[(&Grid, &Grid, f32)], lat: f64, lon: f64) -> Option<f32> {
+        for &(a, b, w) in slice {
+            if let Some(va) = sample_wrapped(a, lon, lat) {
+                if w == 0.0 {
+                    return Some(va);
+                }
+                if let Some(vb) = sample_wrapped(b, lon, lat) {
+                    return Some(va + (vb - va) * w);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn wind(&self, lat: f64, lon: f64) -> Option<Wind> {
+        Some(Wind { u: Self::sample_slice(&self.wind_u, lat, lon)?, v: Self::sample_slice(&self.wind_v, lat, lon)? })
+    }
+
+    #[inline]
+    pub fn has_wind(&self, lat: f64, lon: f64) -> bool {
+        !self.wind_v.is_empty() && Self::sample_slice(&self.wind_u, lat, lon).is_some()
+    }
+
+    #[inline]
+    pub fn current(&self, lat: f64, lon: f64) -> Option<Wind> {
+        Some(Wind { u: Self::sample_slice(&self.current_u, lat, lon)?, v: Self::sample_slice(&self.current_v, lat, lon)? })
+    }
+
+    #[inline]
+    pub fn wave_height(&self, lat: f64, lon: f64) -> Option<f32> {
+        Self::sample_slice(&self.wave_height, lat, lon)
+    }
+
+    #[inline]
+    pub fn gust(&self, lat: f64, lon: f64) -> Option<f32> {
+        Self::sample_slice(&self.gust, lat, lon)
+    }
+}
+
 fn same_shape(a: &Grid, b: &Grid) -> bool {
     a.ncols == b.ncols && a.nrows == b.nrows && (a.xll - b.xll).abs() < 1e-6 && (a.yll - b.yll).abs() < 1e-6 && (a.dx - b.dx).abs() < 1e-9 && (a.dy - b.dy).abs() < 1e-9
 }
@@ -281,6 +333,32 @@ impl WeatherStore {
     /// The value of `p` at a position and time.
     pub fn sample(&self, p: Param, lat: f64, lon: f64, t: DateTime<Utc>) -> Option<f32> {
         self.sample_by(p, lat, lon, t, Grid::sample)
+    }
+
+    /// Pre-resolves the time brackets at `t` for the routing parameters so repeated spatial
+    /// samples at the same timestamp avoid `BTreeMap` and binary-search overhead.
+    pub fn slice_at(&self, t: DateTime<Utc>) -> WeatherSlice<'_> {
+        let pick = |p: Param| -> Vec<(&Grid, &Grid, f32)> {
+            self.fields
+                .get(&p)
+                .map(|all| {
+                    all.iter()
+                        .filter_map(|s| {
+                            let (a, b, w) = Self::bracket(s, t)?;
+                            Some((&a.grid, &b.grid, w))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        WeatherSlice {
+            wind_u: pick(Param::WindU),
+            wind_v: pick(Param::WindV),
+            current_u: pick(Param::CurrentU),
+            current_v: pick(Param::CurrentV),
+            wave_height: pick(Param::WaveHeight),
+            gust: pick(Param::Gust),
+        }
     }
 
     /// `sample` over the grid corners that have data (`Grid::sample_valid`): for currents, which are

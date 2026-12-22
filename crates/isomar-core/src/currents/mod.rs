@@ -149,6 +149,34 @@ impl<W: Environment> Environment for WithCurrents<'_, W> {
     fn horizon(&self) -> Option<DateTime<Utc>> {
         self.wind.horizon()
     }
+
+    fn at(&self, t: DateTime<Utc>) -> Box<dyn crate::routing::isochrone::StepEnv + '_> {
+        Box::new(WithCurrentsStep { wind: self.wind.at(t), currents: self.currents, t })
+    }
+}
+
+struct WithCurrentsStep<'a> {
+    wind: Box<dyn crate::routing::isochrone::StepEnv + 'a>,
+    currents: &'a CurrentField,
+    t: DateTime<Utc>,
+}
+
+impl crate::routing::isochrone::StepEnv for WithCurrentsStep<'_> {
+    fn wind(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.wind.wind(p)
+    }
+    fn has_wind(&self, p: &LatLon) -> bool {
+        self.wind.has_wind(p)
+    }
+    fn current(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.currents.sample(p, self.t)
+    }
+    fn wave_height(&self, p: &LatLon) -> Option<f64> {
+        self.wind.wave_height(p)
+    }
+    fn gust(&self, p: &LatLon) -> Option<f64> {
+        self.wind.gust(p)
+    }
 }
 
 #[cfg(test)]

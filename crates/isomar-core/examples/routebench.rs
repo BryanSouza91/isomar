@@ -2,7 +2,11 @@
 //! from the cached land tiles and a frozen forecast, timing each phase, so a change to the router can be
 //! measured and its results compared (see `design/perf/`).
 //!
-//! `cargo run --release -p isomar-core --example routebench -- <name|R11|R12|R14|R20> [lat0 lon0 lat1 lon1] [route|window|both]`
+//! `cargo run --release -p isomar-core --example routebench -- <SYNTH|name|R11|R12|R14|R20> [lat0 lon0 lat1 lon1] [route|window|both]`
+//!
+//! - `SYNTH` is a 100% self-contained, deterministic Pacific Mexico benchmark (no external weather
+//!   or tile cache needed) covering direct routing, multi-leg anchorage+hold+bailout routing, and a
+//!   3-day Best Departure scan over a synthetic 0.25° 7-day `WeatherStore` (wind, gusts, waves, currents).
 //!
 //! - `BENCH_CACHE`: the folder holding `weather/` (default `testdata/bench-weather`, a copy of the cache
 //!   taken on 2026-11-02; the cache prunes old runs, so the numbers must come from the same files).
@@ -90,6 +94,10 @@ fn summary(ex: &Exploration) -> String {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let name = a.first().cloned().unwrap_or_else(|| "R14".into());
+    if name.eq_ignore_ascii_case("SYNTH") {
+        run_synth();
+        return;
+    }
     let (ends, rest) = match ROUTES.iter().find(|(n, _)| *n == name) {
         Some((_, e)) => (*e, &a[1..]),
         None => {
@@ -253,4 +261,149 @@ fn main() {
     }
     println!("  total            {}", ms(total));
     println!("  result           {}", result.join("; "));
+}
+
+/// Self-contained deterministic Pacific Mexico routing benchmark (zero external files).
+fn run_synth() {
+    use chrono::TimeZone;
+    use isomar_core::chart::grid::Grid;
+    use isomar_core::routing::multileg::{Bailout, LegPlan, Stopover, explore_route_legs};
+    use isomar_core::weather::model::{Field, Param};
+    use isomar_core::weather::store::WeatherStore;
+
+    let total = Instant::now();
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 15, 12, 0, 0).unwrap();
+    let start = LatLon::new(24.05, -109.75); // East of La Paz / Cerralvo Channel
+    let mid = LatLon::new(22.90, -109.75); // Cabo San Lucas anchorage stopover
+    let bailout_pos = LatLon::new(21.65, -106.65); // Islas Marias bailout refuge
+    let dest = LatLon::new(20.65, -105.55); // Banderas Bay
+    let area = Bounds { min_lon: -112.0, max_lon: -103.5, min_lat: 18.5, max_lat: 26.5 };
+
+    // Synthetic coastline + island polygons so RasterLand/DetailedLand do real obstacle checks.
+    let poly = |pts: &[(f64, f64)]| Polygon { rings: vec![pts.iter().map(|&(lon, lat)| [lon, lat]).collect()] };
+    let land_polys = vec![
+        // Southern Baja peninsula
+        poly(&[(-111.5, 26.0), (-110.2, 24.6), (-110.0, 23.0), (-110.2, 22.85), (-111.5, 24.0), (-111.5, 26.0)]),
+        // Isla Cerralvo
+        poly(&[(-109.95, 24.35), (-109.82, 24.35), (-109.82, 24.15), (-109.95, 24.15), (-109.95, 24.35)]),
+        // Islas Marias
+        poly(&[(-106.60, 21.70), (-106.45, 21.70), (-106.45, 21.45), (-106.60, 21.45), (-106.60, 21.70)]),
+        // Mainland Mexico east shore
+        poly(&[(-105.2, 22.5), (-103.5, 22.5), (-103.5, 19.5), (-105.4, 20.4), (-105.2, 22.5)]),
+    ];
+
+    let t = Instant::now();
+    let sea_nm = start.distance_nm(&dest);
+    let res = passage::land_resolution(sea_nm);
+    let base = RasterLand::from_polygons(area, res, &land_polys, 1);
+    let detail: Vec<RasterLand> = [start, mid, bailout_pos, dest]
+        .into_iter()
+        .map(|p| RasterLand::from_polygons(passage::detail_bounds(p), DETAIL_RES, &land_polys, 1))
+        .collect();
+    let land = DetailedLand::new(base, detail);
+    let (cols, rows, _) = land.base.grid();
+    println!("SYNTH: {sea_nm:.0} nm direct; area {:.1}x{:.1} deg", area.width(), area.height());
+    println!("  prepare_land     {} ({cols}x{rows} cells at {res})", ms(t));
+
+    // Synthetic 0.25° 7-day (168h, 3h step) WeatherStore with spatially/temporally varying wind, gusts, waves, currents.
+    let t = Instant::now();
+    let (dx, dy) = (0.25, 0.25);
+    let ncols = ((area.max_lon - area.min_lon) / dx).ceil() as usize + 1;
+    let nrows = ((area.max_lat - area.min_lat) / dy).ceil() as usize + 1;
+    let mut store = WeatherStore::new();
+    for h in (0..=168).step_by(3) {
+        let time = t0 + Duration::hours(h as i64);
+        let phase = (h as f64 / 36.0) * std::f64::consts::TAU;
+        let mut wu = Vec::with_capacity(ncols * nrows);
+        let mut wv = Vec::with_capacity(ncols * nrows);
+        let mut gust = Vec::with_capacity(ncols * nrows);
+        let mut wave = Vec::with_capacity(ncols * nrows);
+        let mut cu = Vec::with_capacity(ncols * nrows);
+        let mut cv = Vec::with_capacity(ncols * nrows);
+        for r in 0..nrows {
+            let lat = area.min_lat + (nrows - 1 - r) as f64 * dy;
+            for c in 0..ncols {
+                let lon = area.min_lon + c as f64 * dx;
+                // NW trade wind ~12-22 kn with a brief 28 kn trough around h=36..54.
+                let trough = (-((h as f64 - 45.0) / 10.0).powi(2)).exp();
+                let base_kn = 13.0 + 3.5 * (phase + (lat - 22.0) * 0.35 + (lon + 108.0) * 0.2).sin() + 14.0 * trough;
+                let dir_rad = (315.0 + 25.0 * (phase * 0.5 + (lon + 108.0) * 0.15).cos()).to_radians();
+                let ms_speed = (base_kn / 1.943_844) as f32;
+                wu.push(-ms_speed * dir_rad.sin() as f32);
+                wv.push(-ms_speed * dir_rad.cos() as f32);
+                gust.push(ms_speed * 1.25);
+                wave.push((0.8 + (base_kn as f32 - 10.0).max(0.0) * 0.11).clamp(0.5, 4.0));
+                cu.push((0.25 * (phase + lat * 0.5).sin()) as f32);
+                cv.push((-0.20 * (phase + lon * 0.4).cos()) as f32);
+            }
+        }
+        let mk = |param, data| Field {
+            param,
+            time,
+            run: Some(t0),
+            grid: Grid { ncols, nrows, xll: area.min_lon, yll: area.min_lat, dx, dy, data },
+        };
+        store.add(mk(Param::WindU, wu));
+        store.add(mk(Param::WindV, wv));
+        store.add(mk(Param::Gust, gust));
+        store.add(mk(Param::WaveHeight, wave));
+        store.add(mk(Param::CurrentU, cu));
+        store.add(mk(Param::CurrentV, cv));
+    }
+    println!("  synth weather    {} ({}x{} grid, 57 steps, 6 params)", ms(t), ncols, nrows);
+
+    let polar = isomar_core::routing::library::current();
+    let mut settings = passage::settings_for_distance(sea_nm);
+    settings.weights = Some(Weights::comfortable());
+    let env = Bounded { env: &StoreEnv(&store), bounds: area };
+    let mut sig = Vec::new();
+
+    // 1. Direct single-leg route (3 repeats for stable timing)
+    let reps = std::env::var("BENCH_REPEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(3usize);
+    let mut direct_times = Vec::new();
+    for rep in 0..reps {
+        let t = Instant::now();
+        let ex = isochrone::explore(start, dest, t0, &polar, &env, &land, &settings, None).expect("direct explore");
+        let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+        direct_times.push(elapsed);
+        if rep == 0 {
+            sig.push(format!("direct: {}", summary(&ex)));
+            println!("  direct #0        {:.0} ms ({} fronts, {} nodes, {})", elapsed, ex.fronts.len(), ex.tree.len(), summary(&ex));
+        }
+    }
+    direct_times.sort_by(f64::total_cmp);
+    println!("  direct median    {:.0} ms (min {:.0} ms, max {:.0} ms)", direct_times[direct_times.len() / 2], direct_times[0], direct_times[direct_times.len() - 1]);
+
+    // 2. Multi-leg passage with anchorage wait + 24h weather hold + conditional bailout
+    let legs = vec![
+        LegPlan {
+            from: start,
+            to: mid,
+            stop_after: Some(Stopover { name: "Cabo".into(), pos: mid, wait_hours: 12.0, max_hold_hours: 24.0 }),
+            bailouts: vec![],
+        },
+        LegPlan {
+            from: mid,
+            to: dest,
+            stop_after: None,
+            bailouts: vec![Bailout { name: "Marias".into(), pos: bailout_pos, max_hold_hours: 24.0 }],
+        },
+    ];
+    let t = Instant::now();
+    let multi = explore_route_legs(&legs, t0, &polar, &env, &land, &settings, None).expect("multileg explore");
+    let multi_ms = t.elapsed().as_secs_f64() * 1000.0;
+    sig.push(format!("multileg: {}", summary(&multi)));
+    println!("  multileg         {:.0} ms ({} fronts, {} nodes, {})", multi_ms, multi.fronts.len(), multi.tree.len(), summary(&multi));
+
+    // 3. Best Departure 3-day scan (3h step = 25 departures)
+    let deps = window::departures(t0, 72.0, 3.0, Some(t0 + Duration::hours(144)));
+    let t = Instant::now();
+    let scan = window::scan(start, dest, &deps, &polar, &env, &land, &settings, &Weights::comfortable(), None).expect("window scan");
+    let scan_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let ranked = scan.ranked();
+    let best = ranked.first().map(|&i| scan.candidates[i].depart.format("%d %H:%M").to_string()).unwrap_or_default();
+    sig.push(format!("window: best {best} ({}/{})", ranked.len(), deps.len()));
+    println!("  window scan      {:.0} ms ({} departures, best {best})", scan_ms, deps.len());
+    println!("  total            {}", ms(total));
+    println!("  result           {}", sig.join("; "));
 }

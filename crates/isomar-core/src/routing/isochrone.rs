@@ -13,7 +13,7 @@ use super::polar::Polar;
 use crate::geo::{LatLon, normalize_bearing};
 use crate::nav::calc::distance_to_segment_nm;
 use crate::vector::Bounds;
-use crate::weather::store::WeatherStore;
+use crate::weather::store::{WeatherSlice, WeatherStore};
 use chrono::{DateTime, Duration, Utc};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,6 +50,92 @@ pub trait Environment: Sync {
     fn horizon(&self) -> Option<DateTime<Utc>> {
         None
     }
+    /// Pre-resolves this environment at a single timestamp `t` so repeated spatial lookups within
+    /// an isochrone step avoid repeated map and time-bracket searches.
+    fn at(&self, t: DateTime<Utc>) -> Box<dyn StepEnv + '_> {
+        Box::new(AtTime { env: self, t })
+    }
+}
+
+/// Weather environment pre-resolved at one timestamp.
+pub trait StepEnv: Sync {
+    fn wind(&self, p: &LatLon) -> Option<(f64, f64)>;
+    fn has_wind(&self, p: &LatLon) -> bool {
+        self.wind(p).is_some()
+    }
+    fn current(&self, _p: &LatLon) -> Option<(f64, f64)> {
+        None
+    }
+    fn wave_height(&self, _p: &LatLon) -> Option<f64> {
+        None
+    }
+    fn gust(&self, _p: &LatLon) -> Option<f64> {
+        None
+    }
+}
+
+struct AtTime<'a, E: Environment + ?Sized> {
+    env: &'a E,
+    t: DateTime<Utc>,
+}
+
+impl<E: Environment + ?Sized> StepEnv for AtTime<'_, E> {
+    fn wind(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.env.wind(p, self.t)
+    }
+    fn has_wind(&self, p: &LatLon) -> bool {
+        self.env.has_wind(p, self.t)
+    }
+    fn current(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.env.current(p, self.t)
+    }
+    fn wave_height(&self, p: &LatLon) -> Option<f64> {
+        self.env.wave_height(p, self.t)
+    }
+    fn gust(&self, p: &LatLon) -> Option<f64> {
+        self.env.gust(p, self.t)
+    }
+}
+
+impl StepEnv for WeatherSlice<'_> {
+    fn wind(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.wind(p.lat, p.lon).map(|w| (crate::weather::model::units::ms_to_kn(w.speed_ms()) as f64, w.blows_from() as f64))
+    }
+    fn has_wind(&self, p: &LatLon) -> bool {
+        self.has_wind(p.lat, p.lon)
+    }
+    fn current(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.current(p.lat, p.lon).map(|c| (crate::weather::model::units::ms_to_kn(c.u) as f64, crate::weather::model::units::ms_to_kn(c.v) as f64))
+    }
+    fn wave_height(&self, p: &LatLon) -> Option<f64> {
+        self.wave_height(p.lat, p.lon).map(|h| h as f64)
+    }
+    fn gust(&self, p: &LatLon) -> Option<f64> {
+        self.gust(p.lat, p.lon).map(|g| crate::weather::model::units::ms_to_kn(g) as f64)
+    }
+}
+
+struct BoundedStep<'a> {
+    inner: Box<dyn StepEnv + 'a>,
+    bounds: Bounds,
+}
+
+impl StepEnv for BoundedStep<'_> {
+    fn wind(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.bounds.contains([p.lon, p.lat]).then(|| self.inner.wind(p)).flatten()
+    }
+    fn has_wind(&self, p: &LatLon) -> bool {
+        self.bounds.contains([p.lon, p.lat]) && self.inner.has_wind(p)
+    }
+    fn current(&self, p: &LatLon) -> Option<(f64, f64)> {
+        self.bounds.contains([p.lon, p.lat]).then(|| self.inner.current(p)).flatten()
+    }
+    fn wave_height(&self, p: &LatLon) -> Option<f64> {
+        self.bounds.contains([p.lon, p.lat]).then(|| self.inner.wave_height(p)).flatten()
+    }
+    fn gust(&self, p: &LatLon) -> Option<f64> {
+        self.bounds.contains([p.lon, p.lat]).then(|| self.inner.gust(p)).flatten()
+    }
 }
 
 /// An environment behind a box, so a composed one can own what it wraps.
@@ -74,6 +160,9 @@ impl<T: Environment + ?Sized> Environment for Box<T> {
     }
     fn horizon(&self) -> Option<DateTime<Utc>> {
         (**self).horizon()
+    }
+    fn at(&self, t: DateTime<Utc>) -> Box<dyn StepEnv + '_> {
+        (**self).at(t)
     }
 }
 
@@ -107,6 +196,10 @@ impl Environment for StoreEnv<'_> {
 
     fn gust(&self, p: &LatLon, t: DateTime<Utc>) -> Option<f64> {
         self.0.sample(crate::weather::model::Param::Gust, p.lat, p.lon, t).map(|g| crate::weather::model::units::ms_to_kn(g) as f64)
+    }
+
+    fn at(&self, t: DateTime<Utc>) -> Box<dyn StepEnv + '_> {
+        Box::new(self.0.slice_at(t))
     }
 }
 
@@ -151,6 +244,10 @@ impl<E: Environment + ?Sized> Environment for Bounded<'_, E> {
 
     fn gust(&self, p: &LatLon, t: DateTime<Utc>) -> Option<f64> {
         self.inside(p).then(|| self.env.gust(p, t)).flatten()
+    }
+
+    fn at(&self, t: DateTime<Utc>) -> Box<dyn StepEnv + '_> {
+        Box::new(BoundedStep { inner: self.env.at(t), bounds: self.bounds })
     }
 }
 
@@ -774,6 +871,8 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
             horizon = Some(front_time);
             break;
         }
+        let step_env = env.at(front_time);
+        let mid_env = env.at(front_time + Duration::milliseconds((dt_s * 500.0) as i64));
         // A leg ending in a cell an earlier front reached is dropped by the pruning below, unless it stays in
         // its own edge cell: such legs (most of an all-round fan) are left out here, before the land and the
         // weather are asked about them. Those near the goal stay, for the arrival and the approach slots.
@@ -790,16 +889,15 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
             .flat_map_iter(|&pi| {
                 let node = &nodes[pi];
                 let own = grid.cell(&node.pos);
-                let t = depart + Duration::milliseconds((node.secs * 1000.0) as i64);
                 let mut out = Vec::new();
-                let Some((tws, twd)) = env.wind(&node.pos, t) else { return out.into_iter() };
-                let c0 = if currents { env.current(&node.pos, t).unwrap_or((0.0, 0.0)) } else { (0.0, 0.0) };
+                let Some((tws, twd)) = step_env.wind(&node.pos) else { return out.into_iter() };
+                let c0 = if currents { step_env.current(&node.pos).unwrap_or((0.0, 0.0)) } else { (0.0, 0.0) };
                 // The boat sails in the wind over the water: the wind over the ground less the current.
                 let (tws, twd) = crate::geo::wind_over_water(tws, twd, c0);
                 if tws > s.max_wind_kn {
                     return out.into_iter();
                 }
-                if let (Some(max), Some(h)) = (s.max_wave_m, env.wave_height(&node.pos, t))
+                if let (Some(max), Some(h)) = (s.max_wave_m, step_env.wave_height(&node.pos))
                     && h > max
                 {
                     return out.into_iter();
@@ -807,19 +905,18 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                 let (ce, cn) = c0;
                 let dt_h = dt_s / 3600.0;
                 let weights = s.weights.as_ref();
-                let wave_0 = weights.filter(|w| w.waves > 0.0).and_then(|_| env.wave_height(&node.pos, t));
-                let gust_0 = weights.filter(|w| w.gusts > 0.0).and_then(|_| env.gust(&node.pos, t));
+                let wave_0 = weights.filter(|w| w.waves > 0.0).and_then(|_| step_env.wave_height(&node.pos));
+                let gust_0 = weights.filter(|w| w.gusts > 0.0).and_then(|_| step_env.gust(&node.pos));
                 // The leg again with the current met halfway along it, which differs from the start's in a
                 // race a mile or two wide or where the stream turns within the leg.
                 let lat_sc = node.pos.lat.to_radians().sin_cos();
-                let t_mid = t + Duration::milliseconds((dt_s * 500.0) as i64);
                 let mid_leg = |c: Cand, (we, wn): (f64, f64)| -> Cand {
                     if !currents {
                         return c;
                     }
                     let half = c.sog * dt_s / 7200.0;
                     let mid = node.pos.destination_by(lat_sc, c.east_unit(), c.north_unit(), half);
-                    let (me, mn) = env.current(&mid, t_mid).unwrap_or((0.0, 0.0));
+                    let (me, mn) = mid_env.current(&mid).unwrap_or((0.0, 0.0));
                     let (east, north) = (we + me, wn + mn);
                     let sog = east.hypot(north);
                     if sog < 0.1 {
@@ -840,8 +937,8 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                                 let cur = ((c.heading - twd + 540.0) % 360.0) - 180.0;
                                 prev * cur < 0.0
                             };
-                        let wave_m = if w.waves > 0.0 { env.wave_height(&c.pos, t_mid).or(wave_0) } else { None };
-                        let gust_kn = if w.gusts > 0.0 { env.gust(&c.pos, t_mid).or(gust_0) } else { None };
+                        let wave_m = if w.waves > 0.0 { mid_env.wave_height(&c.pos).or(wave_0) } else { None };
+                        let gust_kn = if w.gusts > 0.0 { mid_env.gust(&c.pos).or(gust_0) } else { None };
                         c.penalty = node.penalty + leg_penalty(w, dt_h, twa, tws, c.motor, wave_m, gust_kn, manoeuvre);
                     }
                     c
@@ -854,7 +951,7 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
                     // A leg that reaches the goal stops there: what lies beyond does not matter.
                     let end = if distance_to_segment_nm(&node.pos, pos, &goal) <= s.arrival_nm { goal } else { *pos };
                     // Nowhere to go where the weather is not known.
-                    (end == goal || env.has_wind(pos, t)) && !land.blocked(&node.pos, &end)
+                    (end == goal || step_env.has_wind(pos)) && !land.blocked(&node.pos, &end)
                 };
                 // The legs left out, with how far each ends from the goal: the nearest that may be sailed
                 // still counts for the leader and the nearest of all, as it did before they were left out.
