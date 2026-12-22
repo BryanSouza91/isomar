@@ -66,6 +66,8 @@ fn weather_page(app: &AppState) -> Value {
         })
     });
     let cruising_region_days = app.settings.borrow().cruising_region_days.clamp(1, 14);
+    let auto_sync_cruising_region = app.settings.borrow().auto_sync_cruising_region;
+    let needs_cruising_region = cruising_region.is_none();
     let age = crate::weather::layer::forecast_age(&w.store);
     let age_hours = age.map(|a| a.num_hours().max(0));
     let stale = age.is_some_and(|a| a > chrono::Duration::hours(crate::weather::layer::STALE_AFTER_HOURS));
@@ -85,6 +87,8 @@ fn weather_page(app: &AppState) -> Value {
         "cruising_region": cruising_region,
         "cruising_region_days": cruising_region_days,
         "region_day_options": flows::weather::REGION_DAYS,
+        "auto_sync_cruising_region": auto_sync_cruising_region,
+        "needs_cruising_region": needs_cruising_region,
         // What colours the sea (one field: "none", "wind" or "waves"), and what is drawn over it.
         "fill": w.fill.name(), "barbs": w.barbs, "pressure": w.pressure, "wave_arrows": w.wave_arrows,
         // Why the wave colours and arrows cannot show: the forecast loaded has none. A weather route
@@ -181,6 +185,12 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
                     app.apply_settings();
                     app.refresh();
                     app.toast(&gettext("Cruising region saved"));
+                    if b(args, "sync") {
+                        let app = app.clone();
+                        spawn(async move {
+                            flows::weather::sync_cruising_region(&app).await;
+                        });
+                    }
                     json!({})
                 }
                 None => error(gettext("The area is not valid.")),
@@ -197,6 +207,20 @@ pub(super) fn call(app: &Rc<AppState>, name: &str, args: &Value) -> Option<Value
             let app = app.clone();
             spawn(async move {
                 flows::weather::sync_cruising_region(&app).await;
+            });
+            json!({})
+        }
+        "weather_auto_sync_set" => {
+            app.settings.borrow_mut().auto_sync_cruising_region = b(args, "on");
+            app.apply_settings();
+            app.refresh();
+            json!({})
+        }
+        "weather_startup_sync" => {
+            let unmetered = args.get("unmetered").and_then(|v| v.as_bool()).unwrap_or(true);
+            let app = app.clone();
+            spawn(async move {
+                flows::weather::startup_sync(&app, unmetered).await;
             });
             json!({})
         }

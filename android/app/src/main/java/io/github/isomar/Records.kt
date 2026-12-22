@@ -156,6 +156,8 @@ import kotlinx.serialization.Serializable
     val cruisingRegion: CruisingRegion? = null,
     val cruisingRegionDays: Int = 7,
     val regionDayOptions: List<Int> = listOf(7, 10, 14),
+    val autoSyncCruisingRegion: Boolean = true,
+    val needsCruisingRegion: Boolean = false,
 )
 @Serializable data class CurrentSourceLine(val id: String = "", val label: String = "", val detail: String = "")
 @Serializable data class AtlasLine(val id: String = "", val name: String = "", val detail: String = "", val installed: Boolean = false)

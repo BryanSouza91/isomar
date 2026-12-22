@@ -114,6 +114,8 @@ pub struct Settings {
     pub passage_sort: RouteSort,
     /// Default forecast length in days when syncing the saved cruising region (7, 10, or 14).
     pub cruising_region_days: u32,
+    /// Automatically resync the saved cruising region on startup/resume when cached forecasts are over 12 h old.
+    pub auto_sync_cruising_region: bool,
 }
 
 /// How child weather routes and cached runs under a source route are sorted on the Passage page.
@@ -162,6 +164,15 @@ impl CruisingRegion {
             && a.north <= self.north
             && a.west >= self.west
             && a.east <= self.east
+    }
+
+    pub fn contains_bounds(self, b: &crate::vector::Bounds) -> bool {
+        self.is_valid()
+            && b.min_lon <= b.max_lon
+            && b.min_lat >= self.south
+            && b.max_lat <= self.north
+            && b.min_lon >= self.west
+            && b.max_lon <= self.east
     }
 }
 
@@ -247,6 +258,7 @@ impl Default for Settings {
             routing_cached_only: false,
             passage_sort: RouteSort::default(),
             cruising_region_days: 7,
+            auto_sync_cruising_region: true,
         }
     }
 }

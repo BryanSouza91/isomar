@@ -76,7 +76,13 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
         .collect();
     let region_day_model = gtk::StringList::new(&region_day_labels.iter().map(String::as_str).collect::<Vec<_>>());
     let region_days = adw::ComboRow::builder().title(gettext("Forecast length")).model(&region_day_model).visible(false).build();
+    let auto_sync_region = adw::SwitchRow::builder()
+        .title(gettext("Auto-sync when > 12h old"))
+        .subtitle(gettext("Refresh all selected routing models for this region on startup"))
+        .visible(false)
+        .build();
     region.add(&region_days);
+    region.add(&auto_sync_region);
     region.add(&sync_region);
     let clear_region = adw::ButtonRow::builder().title(gettext("Clear cruising region")).start_icon_name("user-trash-symbolic").css_classes(["destructive-action"]).visible(false).build();
     {
@@ -92,6 +98,14 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
     // were four switches of which two turned each other off.
     let show = adw::PreferencesGroup::builder().title(gettext("Show")).build();
     let syncing = Rc::new(Cell::new(false));
+    {
+        let (app, syncing) = (app.clone(), syncing.clone());
+        auto_sync_region.connect_active_notify(move |r| {
+            if !syncing.get() {
+                isomar_app::api::call(&app, "weather_auto_sync_set", &json!({ "on": r.is_active() }));
+            }
+        });
+    }
     let fill = adw::ToggleGroup::builder().homogeneous(false).build();
     for (name, label) in [("none", gettext("None")), ("wind", gettext("Wind")), ("waves", gettext("Waves")), ("current", gettext("Current"))] {
         fill.add(adw::Toggle::builder().name(name).label(label).build());
@@ -278,14 +292,17 @@ pub fn build(app: &Rc<AppState>) -> gtk::Widget {
                 let idx = isomar_app::flows::weather::REGION_DAYS.iter().position(|&x| x == d).unwrap_or(0) as u32;
                 syncing.set(true);
                 region_days.set_selected(idx);
+                auto_sync_region.set_active(w.get("auto_sync_cruising_region").and_then(|v| v.as_bool()).unwrap_or(true));
                 syncing.set(false);
                 region_days.set_visible(true);
+                auto_sync_region.set_visible(true);
                 sync_region.set_visible(true);
                 clear_region.set_visible(true);
             } else {
                 region_summary.set_title(&gettext("Not set"));
                 region_summary.set_subtitle(&gettext("Set from the current chart view to reuse one forecast across all routes in the area."));
                 region_days.set_visible(false);
+                auto_sync_region.set_visible(false);
                 sync_region.set_visible(false);
                 clear_region.set_visible(false);
             }

@@ -85,6 +85,7 @@ object Model {
     var sailSwitch by mutableStateOf(PerfSwitch())
     var charts by mutableStateOf(ChartsPage())
     var weather by mutableStateOf(WeatherPage())
+    var cruisingRegionBannerDismissed by mutableStateOf(false)
     var performance by mutableStateOf<PerformanceInfo?>(null)
 
     // Navigation.

@@ -328,6 +328,13 @@ private fun WeatherPageView() {
                 ) { Text("$days days", maxLines = 1) }
             }
         }
+        BoxedList {
+            SwitchRow(
+                "Auto-sync when > 12h old",
+                w.autoSyncCruisingRegion,
+                subtitle = "Wi-Fi / unmetered only; all selected routing models",
+            ) { Model.send("weather_auto_sync_set", Model.args("on" to it)) }
+        }
     }
     Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = { Model.send("weather_cruising_region_set") }) { Text("Set from view") }

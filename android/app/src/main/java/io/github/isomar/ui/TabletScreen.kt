@@ -173,6 +173,7 @@ private fun ChartArea(chart: @Composable () -> Unit, over: Dp, foldable: Boolean
             if (alarm != null && !alarm.dim && narrow) AlarmCard(alarm)
             for (w in Model.alerts.warnings) Box(Modifier.widthIn(max = 560.dp)) { WarningStrip(w) }
             Model.alerts.hint?.let { Box(Modifier.widthIn(max = 560.dp)) { HintCard(it) } }
+            Box(Modifier.widthIn(max = 560.dp)) { CruisingRegionBanner() }
             Row(Modifier.fillMaxWidth()) {
                 Spacer(Modifier.weight(1f))
                 MapControls(big = underway, zoom = true)

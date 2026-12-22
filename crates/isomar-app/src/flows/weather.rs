@@ -171,7 +171,7 @@ pub fn fetch_fields(req: &Request, cancel: &Arc<AtomicBool>, progress: &(dyn Fn(
         if let Some(w) = wanted.filter(|w| !w.is_empty()) {
             isomar_core::log!("weather: {} steps were in no run; the forecast has gaps or ends early", w.len());
         }
-        cache.prune(4);
+        cache.prune(8);
         Ok(fields)
 }
 
@@ -255,16 +255,109 @@ pub fn model_choices(app: &AppState) -> Vec<ModelChoice> {
         .collect()
 }
 
-/// Downloads `Settings::cruising_region_days` (default 7, up to 14) days of wind, gusts, pressure,
-/// and waves (where available) for the saved cruising region across the selected routing models.
-pub async fn sync_cruising_region(app: &Rc<AppState>) {
-    let Some(cr) = app.settings.borrow().cruising_region.filter(|r| r.is_valid()) else {
-        app.toast(&gettext("Set a cruising region first."));
+/// Loads disk-cached GRIBs for all selected routing models (and the active display model) on a
+/// background thread so startup sees cached forecasts immediately without blocking the UI.
+pub async fn load_cached_sources(app: &Rc<AppState>) {
+    let sources: Vec<Source> = {
+        let s = app.settings.borrow();
+        let w = app.weather.borrow();
+        let mut list = s.routing_sources.clone();
+        if !list.contains(&w.source) {
+            list.push(w.source);
+        }
+        list.into_iter().filter(|src| !w.store_of(*src).is_some_and(|st| !st.is_empty())).collect()
+    };
+    if sources.is_empty() {
         return;
+    }
+    let loaded = bg(move || {
+        let cache = Cache::new(&datadir::cache_dir());
+        let now = Utc::now();
+        sources
+            .into_iter()
+            .filter_map(|src| {
+                let (store, n) = cache.load_source(src, now, Duration::days(14));
+                (n > 0 && !store.is_empty()).then_some((src, store, n))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    if loaded.is_empty() {
+        return;
+    }
+    {
+        let mut w = app.weather.borrow_mut();
+        for (src, store, n) in loaded {
+            isomar_core::log!("weather: loaded {n} cached files for {} at startup", src.label());
+            w.store_of_mut(src).merge(store);
+        }
+        let now = Utc::now();
+        if let Some((lo, hi)) = w.store.time_range() {
+            w.time = now.clamp(lo, hi.max(lo + Duration::minutes(1)));
+        }
+    }
+    app.refresh();
+}
+
+/// Returns the selected routing models that are missing or older than `STALE_AFTER_HOURS` (12 h)
+/// over the saved cruising region.
+pub fn stale_cruising_region_sources(app: &AppState) -> Vec<Source> {
+    let Some(cr) = app.settings.borrow().cruising_region.filter(|r| r.is_valid()) else {
+        return Vec::new();
     };
     let (sources, days): (Vec<Source>, u32) = {
         let s = app.settings.borrow();
         let srcs = if s.routing_sources.is_empty() { vec![app.weather.borrow().source] } else { s.routing_sources.clone() };
+        (srcs, s.cruising_region_days.clamp(1, 14))
+    };
+    let area = cr.to_area().outward(2.0);
+    let bounds = crate::core::vector::Bounds { min_lon: area.west, max_lon: area.east, min_lat: area.south, max_lat: area.north };
+    let now = Utc::now();
+    let w = app.weather.borrow();
+    sources
+        .into_iter()
+        .filter(|src| {
+            if !src.covers(area.south, area.west, area.north, area.east) {
+                return false;
+            }
+            let target_hours = (days * 24).min(src.max_hours()) as i64;
+            let until = now + Duration::hours((target_hours - 12).max(24));
+            !w.store_of(*src).is_some_and(|st| {
+                crate::core::weather::planner::covers_passage(
+                    st,
+                    *src,
+                    &bounds,
+                    &[],
+                    until,
+                    now,
+                    Some(crate::weather::layer::STALE_AFTER_HOURS),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Downloads `Settings::cruising_region_days` (default 7, up to 14) days of wind, gusts, pressure,
+/// and waves (where available) for the saved cruising region across the selected routing models.
+pub async fn sync_cruising_region(app: &Rc<AppState>) {
+    sync_cruising_region_models(app, None, false).await;
+}
+
+/// Syncs `only` (or all selected routing models when `None`) for the saved cruising region.
+pub async fn sync_cruising_region_models(app: &Rc<AppState>, only: Option<&[Source]>, quiet_when_noop: bool) {
+    let Some(cr) = app.settings.borrow().cruising_region.filter(|r| r.is_valid()) else {
+        if !quiet_when_noop {
+            app.toast(&gettext("Set a cruising region first."));
+        }
+        return;
+    };
+    let (sources, days): (Vec<Source>, u32) = {
+        let s = app.settings.borrow();
+        let srcs = match only {
+            Some(list) => list.to_vec(),
+            None if s.routing_sources.is_empty() => vec![app.weather.borrow().source],
+            None => s.routing_sources.clone(),
+        };
         (srcs, s.cruising_region_days.clamp(1, 14))
     };
     let area = cr.to_area().outward(2.0);
@@ -311,6 +404,25 @@ pub async fn sync_cruising_region(app: &Rc<AppState>) {
     if synced > 0 || depth_cached > 0 {
         app.toast(&gettext_f("Cruising region synced ({n} model(s), {d} depth tiles)", &[("n", &synced.to_string()), ("d", &depth_cached.to_string())]));
     }
+}
+
+/// Loads cached forecasts at startup/resume and, when `auto_sync_cruising_region` is enabled on an
+/// unmetered connection, automatically refreshes any selected cruising-region models older than 12 h.
+pub async fn startup_sync(app: &Rc<AppState>, unmetered: bool) {
+    load_cached_sources(app).await;
+    if !unmetered || crate::debug::offline() || app.jobs.busy("weather") {
+        return;
+    }
+    let auto = app.settings.borrow().auto_sync_cruising_region;
+    if !auto {
+        return;
+    }
+    let stale = stale_cruising_region_sources(app);
+    if stale.is_empty() {
+        return;
+    }
+    isomar_core::log!("weather: auto-syncing {} stale/missing cruising region model(s)", stale.len());
+    sync_cruising_region_models(app, Some(&stale), true).await;
 }
 
 /// Downloads the weather for `req` as a job (with a progress bar and Cancel) and loads it. Returns

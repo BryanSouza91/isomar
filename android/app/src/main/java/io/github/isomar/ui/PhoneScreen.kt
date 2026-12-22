@@ -171,6 +171,7 @@ fun PhoneScreen(chart: @Composable () -> Unit) {
             else TopBar(onPages = { sheet.go(Stop.Full) })
             for (w in Model.alerts.warnings) WarningStrip(w)
             Model.alerts.hint?.let { HintCard(it) }
+            CruisingRegionBanner()
             Row(Modifier.fillMaxWidth()) {
                 Spacer(Modifier.weight(1f))
                 MapControls(big = underway)

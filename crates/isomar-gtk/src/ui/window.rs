@@ -141,6 +141,62 @@ impl MainWindow {
         let strips = Strips::new(&app);
         let footer = FooterStrip::new(&app);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // One-time startup banner when no cruising region is set yet: lets the user pan/zoom to
+        // their area and click "Set & sync", or dismiss for this session.
+        let region_banner_dismissed = Rc::new(Cell::new(false));
+        let region_banner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_start(12)
+            .margin_end(8)
+            .margin_top(6)
+            .margin_bottom(6)
+            .visible(app.settings.borrow().cruising_region.is_none())
+            .build();
+        let region_label = gtk::Label::builder()
+            .label(gettext("No cruising region set. Pan to your cruising area to cache weather for offline routing."))
+            .hexpand(true)
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        let region_set_btn = gtk::Button::builder()
+            .label(gettext("Set & sync"))
+            .css_classes(["suggested-action"])
+            .valign(gtk::Align::Center)
+            .build();
+        let region_close_btn = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text(gettext("Dismiss"))
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        region_banner.append(&region_label);
+        region_banner.append(&region_set_btn);
+        region_banner.append(&region_close_btn);
+        {
+            let (app, banner) = (app.clone(), region_banner.clone());
+            region_set_btn.connect_clicked(move |_| {
+                isomar_app::api::call(&app, "weather_cruising_region_set", &serde_json::json!({ "sync": true }));
+                banner.set_visible(false);
+            });
+        }
+        {
+            let (dismissed, banner) = (region_banner_dismissed.clone(), region_banner.clone());
+            region_close_btn.connect_clicked(move |_| {
+                dismissed.set(true);
+                banner.set_visible(false);
+            });
+        }
+        {
+            let (app_w, dismissed, banner) = (Rc::downgrade(&app), region_banner_dismissed.clone(), region_banner.clone());
+            app.on_refresh(move || {
+                if let Some(app) = app_w.upgrade() {
+                    let show = !dismissed.get() && app.settings.borrow().cruising_region.is_none();
+                    banner.set_visible(show);
+                }
+            });
+        }
+        column.append(&region_banner);
         column.append(&strips.widget);
         column.append(&overlay);
         column.append(&footer.widget);
@@ -255,6 +311,8 @@ impl MainWindow {
         if isomar_app::host::start_connections(&app, &settings) {
             app.toast(&gettext("No data source: open the menu and choose Connections"));
         }
+        // Load disk-cached weather forecasts and auto-resync the cruising region if > 12h old.
+        isomar_app::api::call(&app, "weather_startup_sync", &serde_json::json!({ "unmetered": true }));
 
         // The 4 Hz clock: connections, navigation and alarms, and what the chrome shows of them.
         let notifier = Notifier::new();

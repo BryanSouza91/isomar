@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Report
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -115,6 +116,34 @@ fun WarningStrip(w: Strip) {
         w.acknowledge?.let { TextButton(onClick = { Model.command("alert_acknowledge", w.id) }) { Text(it, color = fg) } }
         w.action?.let { TextButton(onClick = { Model.command("alert_action", w.id) }) { Text(it, color = fg) } }
         w.dismiss?.let { TextButton(onClick = { Model.command("alert_dismiss", w.id) }) { Text(it, color = fg) } }
+    }
+}
+
+/** One-time startup banner when no cruising region is set yet. */
+@Composable
+fun CruisingRegionBanner() {
+    if (!Model.weather.needsCruisingRegion || Model.cruisingRegionBannerDismissed) return
+    FloatingCard(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                "No cruising region set. Pan to your area to cache weather.",
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = {
+                Model.send("weather_cruising_region_set", Model.args("sync" to true))
+                Model.cruisingRegionBannerDismissed = true
+            }) { Text("Set & sync") }
+            IconButton(onClick = { Model.cruisingRegionBannerDismissed = true }) {
+                Icon(Icons.Outlined.Close, "Dismiss")
+            }
+        }
     }
 }
 

@@ -87,12 +87,20 @@ fn the_weather_estimate_needs_a_valid_area() {
 fn cruising_region_and_cached_only_defaults_work() {
     let app = app();
     assert!(call(&app, "weather_page", &Value::Null)["cruising_region"].is_null());
+    assert_eq!(call(&app, "weather_page", &Value::Null)["needs_cruising_region"], true);
+    assert_eq!(call(&app, "weather_page", &Value::Null)["auto_sync_cruising_region"], true);
+    call(&app, "weather_auto_sync_set", &json!({ "on": false }));
+    assert_eq!(call(&app, "weather_page", &Value::Null)["auto_sync_cruising_region"], false);
+    call(&app, "weather_auto_sync_set", &json!({ "on": true }));
+    assert_eq!(call(&app, "weather_page", &Value::Null)["auto_sync_cruising_region"], true);
     let r = call(&app, "weather_cruising_region_set", &Value::Null);
     assert!(r.get("error").is_none(), "{r}");
     assert!(call(&app, "weather_page", &Value::Null)["cruising_region"]["label"].is_string());
+    assert_eq!(call(&app, "weather_page", &Value::Null)["needs_cruising_region"], false);
     assert!(app.settings.borrow().cruising_region.is_some());
     call(&app, "weather_cruising_region_clear", &Value::Null);
     assert!(call(&app, "weather_page", &Value::Null)["cruising_region"].is_null());
+    assert_eq!(call(&app, "weather_page", &Value::Null)["needs_cruising_region"], true);
     assert!(app.settings.borrow().cruising_region.is_none());
 
     let mut route = crate::core::nav::model::Route::new("Test");

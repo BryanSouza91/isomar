@@ -122,6 +122,9 @@ class MainActivity : ComponentActivity() {
             if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
         }
         gps.start()
+        if (!Screenshots.on(this)) {
+            Model.send("weather_startup_sync", Model.args("unmetered" to !Model.isMeteredNetwork()))
+        }
     }
 
     override fun onStop() {

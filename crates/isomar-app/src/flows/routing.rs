@@ -297,26 +297,60 @@ pub fn cached_weather_summary(app: &AppState, sources: &[Source]) -> String {
     }
 }
 
-/// Fetches `source`'s forecast for the box round `points` and `area` (and `extra` groups besides wind
-/// and pressure), unless what is loaded already covers it, and shows it. The box is rounded outwards
-/// to whole `FORECAST_LATTICE_DEG`, so a route nudged a little asks for the same forecast and finds it
-/// loaded (or in the cache). If a saved cruising region contains the passage, that full region box is
-/// used so chained routes reuse one forecast. When `cached_only` is true, nothing is downloaded.
-/// False when the download was cancelled, failed, or cached data does not cover the passage.
+/// Ensures `source`'s forecast covers `area` through `until` (and `extra` groups besides wind and
+/// pressure). Uses cached/loaded forecasts first (including cruising-region caches and merged areas)
+/// without hitting the network. Only downloads when `!cached_only` and the cache does not cover
+/// the passage spatially and temporally.
 pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, cached_only: bool) -> bool {
     crate::flows::weather::show_source(app, source);
+    load_cached_source(app, source);
+    let now = Utc::now();
+    // Regional models also need their parent model loaded/checked first.
+    if let Some(parent) = source.parent() {
+        load_cached_source(app, parent);
+    }
+    let fresh = app.weather.borrow().store_of(source).is_some_and(|st| {
+        planner::covers_passage(st, source, &area, extra, until, now, Some(crate::weather::layer::STALE_AFTER_HOURS))
+    });
+    if fresh {
+        isomar_core::log!("route: the {} forecast over {:?} is loaded (fresh)", source.label(), area);
+        return true;
+    }
+    let covered_stale = app.weather.borrow().store_of(source).is_some_and(|st| {
+        planner::covers_passage(st, source, &area, extra, until, now, None)
+    });
+    if covered_stale {
+        let age_h = app
+            .weather
+            .borrow()
+            .store_of(source)
+            .and_then(|st| st.latest_run())
+            .map(|r| (now - r).num_hours().max(0))
+            .unwrap_or(0);
+        isomar_core::log!("route: the {} forecast over {:?} is loaded ({age_h}h old, reusing cache)", source.label(), area);
+        app.toast(&gettext_f("Using cached {model} ({h}h old)", &[("model", source.label()), ("h", &age_h.to_string())]));
+        return true;
+    }
+    if cached_only {
+        let has_wind = app.weather.borrow().store_of(source).is_some_and(|st| st.wind_range_in(Some(&area)).is_some());
+        isomar_core::log!("route: cached-only {} over {:?}: {}", source.label(), area, if has_wind { "partial" } else { "missing" });
+        if has_wind {
+            app.toast(&gettext_f("Cached {model} forecast is partial or ends before arrival", &[("model", source.label())]));
+        }
+        return has_wind;
+    }
     let mut points = points.to_vec();
     points.extend([LatLon::new(area.min_lat, area.min_lon), LatLon::new(area.max_lat, area.max_lon)]);
     let Some(mut req) = planner::route_request(source, &points) else { return true };
     req.area = req.area.outward(FORECAST_LATTICE_DEG);
-    // Expand to the saved cruising region when the passage lies inside it so all legs share one box.
-    if let Some(cr) = app.settings.borrow().cruising_region
-        && cr.contains_area(&req.area)
-    {
-        req.area = cr.to_area().outward(FORECAST_LATTICE_DEG);
-    }
-    // A regional model: its parent's forecast first, for around it and after it, then its own over the
-    // part of the passage it covers.
+    let (in_region, region_days) = {
+        let s = app.settings.borrow();
+        let in_cr = s.cruising_region.filter(|cr| cr.contains_bounds(&area));
+        if let Some(cr) = in_cr {
+            req.area = cr.to_area().outward(FORECAST_LATTICE_DEG);
+        }
+        (in_cr.is_some(), s.cruising_region_days.clamp(1, 14))
+    };
     if let Some(parent) = source.parent() {
         if !Box::pin(ensure_forecast(app, parent, &points, area, extra, until, cached_only)).await {
             return false;
@@ -329,23 +363,15 @@ pub async fn ensure_forecast(app: &Rc<AppState>, source: Source, points: &[LatLo
         req.area = inside;
     }
     req.groups.extend(extra.iter().filter(|g| !req.groups.contains(g)).copied().collect::<Vec<_>>());
+    let needed = ((until - now).num_hours() + 12).clamp(24, source.max_hours() as i64) as u32;
+    req.horizon_hours = if in_region { needed.max(region_days * 24).min(source.max_hours()) } else { needed };
     if !source.crops_on_server() {
-        let hours = (until - Utc::now()).num_hours() + 12;
-        req.horizon_hours = hours.clamp(24, source.max_hours() as i64) as u32;
         // Pressure is only for the isobars, and from a whole-globe or whole-Europe model it would add a
         // quarter to the download.
         req.groups.retain(|g| *g != Group::Pressure);
     }
-    load_cached_source(app, source);
-    if cached_only {
-        let has_wind = app.weather.borrow().store_of(source).is_some_and(|st| st.wind_range_in(Some(&area)).is_some());
-        isomar_core::log!("route: cached-only {} over {:?}: {}", source.label(), area, if has_wind { "available" } else { "missing" });
-        return has_wind;
-    }
-    // Not inside the `if`: the borrow must end before the download takes its own.
-    let covered = app.weather.borrow().store_of(source).is_some_and(|st| planner::covers(st, &req, Utc::now()));
-    isomar_core::log!("route: the {} forecast over {:?} for {} h is {}", source.label(), req.area, req.horizon_hours, if covered { "loaded" } else { "to download" });
-    covered || crate::flows::weather::run_download(app, req).await
+    isomar_core::log!("route: downloading {} forecast over {:?} for {} h", source.label(), req.area, req.horizon_hours);
+    crate::flows::weather::run_download(app, req).await
 }
 
 /// What a search needs besides the departure, so the weather window can run
@@ -673,14 +699,53 @@ pub fn models_of(app: &AppState, sources: &[Source]) -> Vec<Source> {
     if v.is_empty() { vec![app.weather.borrow().source] } else { v }
 }
 
-/// Fetches each model's forecast for the passage, and keeps the models whose forecast came and
-/// covers `depart`. When none does, the reason is told and the list is empty.
+/// Ensures each model's forecast covers the passage, reusing cached data first and asking the user
+/// before downloading when a route extends outside the cruising region or cached coverage is missing.
 #[allow(clippy::too_many_arguments)]
 pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Source], points: &[LatLon], area: Bounds, extra: &[Group], until: chrono::DateTime<Utc>, depart: chrono::DateTime<Utc>, title: &str, cached_only: bool) -> Vec<Source> {
+    let mut effective_cached_only = cached_only;
+    let mut user_declined_download = false;
+    if !cached_only {
+        let now = Utc::now();
+        let mut uncovered: Vec<Source> = Vec::new();
+        for src in sources {
+            load_cached_source(app, *src);
+            let src_extra: Vec<Group> = extra.iter().copied().filter(|g| src.has(*g)).collect();
+            let covered = app.weather.borrow().store_of(*src).is_some_and(|st| {
+                planner::covers_passage(st, *src, &area, &src_extra, until, now, None)
+            });
+            if !covered {
+                uncovered.push(*src);
+            }
+        }
+        if !uncovered.is_empty() {
+            let names: Vec<&str> = uncovered.iter().map(|s| s.label()).collect();
+            let outside_region = app.settings.borrow().cruising_region.is_some_and(|cr| cr.is_valid() && !cr.contains_bounds(&area));
+            let body = if outside_region {
+                gettext_f(
+                    "This route extends outside your cruising region. Download {models} for this passage? Downloaded data will be cached and merged to extend coverage.",
+                    &[("models", &names.join(", "))],
+                )
+            } else {
+                gettext_f(
+                    "Cached {models} forecast does not cover this passage or its full duration. Download now? Downloaded data will be cached and merged.",
+                    &[("models", &names.join(", "))],
+                )
+            };
+            let allowed = match app.shell() {
+                Some(sh) => sh.confirm(&gettext("Download weather for this route?"), &body, &gettext("Download"), false).await,
+                None => false,
+            };
+            if !allowed {
+                effective_cached_only = true;
+                user_declined_download = true;
+            }
+        }
+    }
     let mut ok = Vec::new();
     let mut problem = None;
     for (i, src) in sources.iter().enumerate() {
-        let detail = if cached_only {
+        let detail = if effective_cached_only {
             gettext_f("Checking cached {model} forecast", &[("model", src.label())])
         } else if sources.len() > 1 {
             gettext_f("Getting the {model} forecast ({i} of {n})", &[("model", src.label()), ("i", &(i + 1).to_string()), ("n", &sources.len().to_string())])
@@ -689,7 +754,7 @@ pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Sourc
         };
         job.detail(&detail);
         let extra: Vec<Group> = extra.iter().copied().filter(|g| src.has(*g)).collect();
-        if !ensure_forecast(app, *src, points, area, &extra, until, cached_only).await {
+        if !ensure_forecast(app, *src, points, area, &extra, until, effective_cached_only).await {
             continue;
         }
         let range = app.weather.borrow().store_of(*src).and_then(|st| st.wind_range_in(Some(&area)));
@@ -702,13 +767,17 @@ pub async fn forecasts_for(app: &Rc<AppState>, job: &JobHandle, sources: &[Sourc
         }
     }
     if ok.is_empty() {
-        let msg = if cached_only {
-            gettext("No cached forecast covers this passage. Switch off 'Use cached weather only' or sync your cruising region on Wi-Fi.")
+        if user_declined_download {
+            app.toast(&gettext("Skipped download; no cached forecast covers this passage."));
         } else {
-            problem.unwrap_or_default()
-        };
-        if !msg.is_empty() {
-            app.show_error(title, &msg);
+            let msg = if effective_cached_only {
+                gettext("No cached forecast covers this passage. Switch off 'Use cached weather only' or sync your cruising region on Wi-Fi.")
+            } else {
+                problem.unwrap_or_default()
+            };
+            if !msg.is_empty() {
+                app.show_error(title, &msg);
+            }
         }
     } else if ok.len() < sources.len() {
         let left: Vec<&str> = sources.iter().filter(|s| !ok.contains(s)).map(|s| s.label()).collect();

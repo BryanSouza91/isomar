@@ -513,6 +513,36 @@ pub fn covers(store: &WeatherStore, req: &Request, now: DateTime<Utc>) -> bool {
     wind && req.groups.iter().filter(|g| matches!(g, Group::Gust | Group::Waves) && req.source.has(**g)).all(|g| store.reaches_union(g.params()[0], &want, enough))
 }
 
+/// Whether `store` already covers a passage over `area` through `until` (capped at `source.max_hours()`
+/// from `now`), including any requested `extra` groups the model publishes. When `max_age_hours` is
+/// `Some(h)`, the latest run in `store` must also be at most `h` hours old.
+pub fn covers_passage(
+    store: &WeatherStore,
+    source: Source,
+    area: &Bounds,
+    extra: &[Group],
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+    max_age_hours: Option<i64>,
+) -> bool {
+    if area.min_lon > area.max_lon {
+        return false;
+    }
+    if let Some(max_h) = max_age_hours {
+        let Some(run) = store.latest_run() else { return false };
+        if now - run > Duration::hours(max_h) {
+            return false;
+        }
+    }
+    let max_end = now + Duration::hours(source.max_hours() as i64 - 6);
+    let target = until.min(max_end);
+    let wind = [Param::WindU, Param::WindV].iter().all(|p| store.reaches_union(*p, area, target));
+    wind && extra
+        .iter()
+        .filter(|g| matches!(g, Group::Gust | Group::Waves) && source.has(**g))
+        .all(|g| store.reaches_union(g.params()[0], area, target))
+}
+
 /// Plans a request against one run of its model.
 pub fn plan(req: &Request, run: DateTime<Utc>, now: DateTime<Utc>) -> Plan {
     match req.source {
@@ -862,6 +892,33 @@ mod tests {
         store.merge(store_of(&there.area, end));
         assert!(covers(&store, &here, now) && covers(&store, &there, now), "both are there");
         assert!(store.wind(46.0, -6.0, end).is_some() && store.wind(-38.0, 174.5, end).is_some());
+    }
+
+    #[test]
+    fn covers_passage_accepts_cruising_region_horizon_and_checks_age() {
+        let now = t(26, 12, 0);
+        let region = Area::new(20.0, -114.0, 32.0, -104.0);
+        let passage = Bounds { min_lon: -110.5, max_lon: -108.5, min_lat: 23.5, max_lat: 25.5 };
+        // A 7-day GFS cruising-region forecast (168h) must cover a 3-day passage without asking for 16 days.
+        let mut fresh = store_of(&region, now + Duration::hours(168));
+        for p in [Param::WindU, Param::WindV] {
+            let mut f = fresh.nearest(p, now + Duration::hours(168)).unwrap().clone();
+            f.run = Some(now - Duration::hours(10));
+            fresh.add(f);
+        }
+        let until = now + Duration::hours(72);
+        assert!(covers_passage(&fresh, Source::Gfs, &passage, &[], until, now, Some(12)));
+        assert!(!covers_passage(&fresh, Source::Gfs, &passage, &[], now + Duration::hours(200), now, Some(12)));
+
+        // A 14h-old run fails the 12h freshness check, but still satisfies spatial/temporal coverage when max_age is None.
+        let mut stale = store_of(&region, now + Duration::hours(168));
+        for p in [Param::WindU, Param::WindV] {
+            let mut f = stale.nearest(p, now + Duration::hours(168)).unwrap().clone();
+            f.run = Some(now - Duration::hours(14));
+            stale.add(f);
+        }
+        assert!(!covers_passage(&stale, Source::Gfs, &passage, &[], until, now, Some(12)));
+        assert!(covers_passage(&stale, Source::Gfs, &passage, &[], until, now, None));
     }
 
     #[test]
