@@ -888,8 +888,17 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
             .with_min_len(MIN_POINTS_A_TASK)
             .flat_map_iter(|&pi| {
                 let node = &nodes[pi];
-                let own = grid.cell(&node.pos);
                 let mut out = Vec::new();
+                // Once we have an arrival with `best_cost`, any branch whose minimum possible
+                // remaining time (great-circle at `fastest_kn`, zero extra penalty) cannot beat
+                // `best_cost` can be pruned without affecting the optimal route.
+                if best_cost.is_finite() {
+                    let min_rem_s = (node.pos.distance_nm(&goal) - s.arrival_nm).max(0.0) / fastest_kn * 3600.0;
+                    if node.secs + node.penalty * 3600.0 + min_rem_s >= best_cost {
+                        return out.into_iter();
+                    }
+                }
+                let own = grid.cell(&node.pos);
                 let Some((tws, twd)) = step_env.wind(&node.pos) else { return out.into_iter() };
                 let c0 = if currents { step_env.current(&node.pos).unwrap_or((0.0, 0.0)) } else { (0.0, 0.0) };
                 // The boat sails in the wind over the water: the wind over the ground less the current.
@@ -1011,6 +1020,9 @@ pub fn explore(start: LatLon, dest: LatLon, depart: DateTime<Utc>, polar: &Polar
             })
             .collect();
         if candidates.is_empty() {
+            if arrived.is_some() {
+                break;
+            }
             // Nothing can move any more. With earlier fronts there is still
             // something to choose from; with none there is nothing to show.
             if step == 0 {
