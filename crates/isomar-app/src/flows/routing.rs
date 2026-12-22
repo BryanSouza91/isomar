@@ -436,20 +436,57 @@ pub async fn passage_area(app: &Rc<AppState>, start: LatLon, dest: LatLon) -> (B
 /// Fine masks added where the router's mask cuts the way by water (a
 /// strait its margin closes, like Messina at 0.01 degree), at most this many.
 const MAX_CUTS: usize = 6;
+/// Number of recent `DetailedLand` masks kept in memory (along with their cached `seaway` fields).
+const LAND_CACHE_CAP: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LandCacheKey {
+    bounds: [u64; 4],
+    res: u64,
+    safety_depth: u64,
+    detail_pts: Vec<(u64, u64)>,
+}
+
+pub(crate) type LandCacheEntry = (LandCacheKey, Arc<DetailedLand>, usize);
+
+fn land_cache_key(b: Bounds, res: f64, safety_depth_m: f64, start: LatLon, dest: LatLon, extra_detail: &[LatLon]) -> LandCacheKey {
+    let pt = |p: LatLon| (p.lat.to_bits(), p.lon.to_bits());
+    let detail_pts = [start, dest].into_iter().chain(extra_detail.iter().copied()).map(pt).collect();
+    LandCacheKey {
+        bounds: [b.min_lon.to_bits(), b.min_lat.to_bits(), b.max_lon.to_bits(), b.max_lat.to_bits()],
+        res: res.to_bits(),
+        safety_depth: safety_depth_m.to_bits(),
+        detail_pts,
+    }
+}
 
 /// The router's land and shallow-water mask for the passage, and how many land tiles could
 /// not be had. Loads existing depth grids plus cached (or downloadable when `!cached_only`)
 /// global GEBCO/EMODnet tiles and masks cells shallower than `Settings::safety_depth`.
+/// Reuses a cached `Arc<DetailedLand>` (including its warm `seaway` fields) when the passage
+/// bounds, detail points, resolution, and safety depth match.
 #[allow(clippy::too_many_arguments)]
-pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, extra_detail: &[LatLon], b: Bounds, sea_nm: f64, path: &[LatLon], cached_only: bool) -> (DetailedLand, usize) {
+pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, extra_detail: &[LatLon], b: Bounds, sea_nm: f64, path: &[LatLon], cached_only: bool) -> (Arc<DetailedLand>, usize) {
     use rayon::prelude::*;
+    let res = land_resolution(sea_nm);
+    let safety_depth_m = f64::from(app.settings.borrow().safety_depth).max(0.0);
+    let cache_key = land_cache_key(b, res, safety_depth_m, start, dest, extra_detail);
+    if let Some((land, missing)) = app
+        .land_cache
+        .borrow()
+        .iter()
+        .find(|(k, _, missing)| *k == cache_key && (*missing == 0 || cached_only))
+        .map(|(_, l, m)| (Arc::clone(l), *m))
+    {
+        isomar_core::log!("route: reusing cached DetailedLand mask");
+        return (land, missing);
+    }
     // The finest local coast, plus the downloaded land for what it does not
     // reach (a foreign shore inside a local store's bounding box). Both are
     // rasterised as a union, so overlapping them does no harm.
     let mut polygons = app.land.borrow().as_ref().map(|l| l.polygons_in(&b)).unwrap_or_default();
     let (tile_land, mut missing_tiles) = crate::tiles::land_polygons(app, b).await;
     polygons.extend(tile_land);
-    let res = land_resolution(sea_nm);
     // The ends and any intermediate stopovers/bailout anchorages get a finer mask, from finer tiles.
     let mut detail = Vec::new();
     for p in [start, dest].into_iter().chain(extra_detail.iter().copied()) {
@@ -460,7 +497,6 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, extra
         missing_tiles += missing;
         detail.push((db, polys));
     }
-    let safety_depth_m = f64::from(app.settings.borrow().safety_depth).max(0.0);
     let (mut depth_grids, wanted_depth) = {
         let depth = app.depth.borrow();
         let grids = depth.as_ref().map(|d| d.grids_in(&b)).unwrap_or_default();
@@ -516,6 +552,15 @@ pub async fn prepare_land(app: &Rc<AppState>, start: LatLon, dest: LatLon, extra
         .await;
     }
 
+    let land = Arc::new(land);
+    {
+        let mut cache = app.land_cache.borrow_mut();
+        cache.retain(|(k, _, _)| *k != cache_key);
+        if cache.len() >= LAND_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((cache_key, Arc::clone(&land), missing_tiles));
+    }
     (land, missing_tiles)
 }
 
@@ -841,7 +886,7 @@ async fn route(app: &Rc<AppState>, req: RouteRequest, job: &Rc<JobHandle>) {
     settings.weights = Some(app.settings.borrow().weather_window.weights.clone());
     job.detail(&gettext("Preparing the land"));
     let (land, missing_tiles) = prepare_land(app, start, dest, &extra_detail, area, sea_nm, &path, req.cached_only).await;
-    let search = Search { source: models[0], start, dest, legs, polar, settings, area, land: Arc::new(land) };
+    let search = Search { source: models[0], start, dest, legs, polar, settings, area, land };
 
     let progress = Arc::new(Progress::default());
     follow_search(job, progress.clone());

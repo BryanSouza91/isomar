@@ -95,7 +95,8 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let name = a.first().cloned().unwrap_or_else(|| "R14".into());
     if name.eq_ignore_ascii_case("SYNTH") {
-        run_synth();
+        let mode = a.get(1).map(String::as_str).unwrap_or("all");
+        run_synth(mode);
         return;
     }
     let (ends, rest) = match ROUTES.iter().find(|(n, _)| *n == name) {
@@ -264,12 +265,14 @@ fn main() {
 }
 
 /// Self-contained deterministic Pacific Mexico routing benchmark (zero external files).
-fn run_synth() {
+/// `mode` can be `"all"` (default) or `"land"` (only benchmarks `DetailedLand` + `mask_shallows` + `seaway`).
+fn run_synth(mode: &str) {
     use chrono::TimeZone;
     use isomar_core::chart::grid::Grid;
     use isomar_core::routing::multileg::{Bailout, LegPlan, Stopover, explore_route_legs};
     use isomar_core::weather::model::{Field, Param};
     use isomar_core::weather::store::WeatherStore;
+    use std::sync::Arc;
 
     let total = Instant::now();
     let t0 = Utc.with_ymd_and_hms(2026, 11, 15, 12, 0, 0).unwrap();
@@ -295,15 +298,54 @@ fn run_synth() {
     let t = Instant::now();
     let sea_nm = start.distance_nm(&dest);
     let res = passage::land_resolution(sea_nm);
-    let base = RasterLand::from_polygons(area, res, &land_polys, 1);
-    let detail: Vec<RasterLand> = [start, mid, bailout_pos, dest]
+    let t_base = Instant::now();
+    let mut base = RasterLand::from_polygons(area, res, &land_polys, 1);
+    let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+    let t_det = Instant::now();
+    let mut detail: Vec<RasterLand> = [start, mid, bailout_pos, dest]
         .into_iter()
         .map(|p| RasterLand::from_polygons(passage::detail_bounds(p), DETAIL_RES, &land_polys, 1))
         .collect();
+    let detail_ms = t_det.elapsed().as_secs_f64() * 1000.0;
+    if mode.eq_ignore_ascii_case("land") {
+        // Synthetic GEBCO-like bathymetry grid (~0.02° spacing) to measure `mask_shallows`.
+        let (bdx, bdy) = (0.02, 0.02);
+        let bcols = ((area.max_lon - area.min_lon) / bdx).ceil() as usize + 1;
+        let brows = ((area.max_lat - area.min_lat) / bdy).ceil() as usize + 1;
+        let bdata = vec![-250.0f32; bcols * brows];
+        let bathy = vec![Arc::new(Grid { ncols: bcols, nrows: brows, xll: area.min_lon, yll: area.min_lat, dx: bdx, dy: bdy, data: bdata })];
+        let t_sh = Instant::now();
+        base.mask_shallows(&bathy, 3.0);
+        for d in &mut detail {
+            d.mask_shallows(&bathy, 3.0);
+        }
+        let sh_ms = t_sh.elapsed().as_secs_f64() * 1000.0;
+        let land = DetailedLand::new(base, detail);
+        let (cols, rows, _) = land.base.grid();
+        let t_s1 = Instant::now();
+        let _ = land.seaway(dest);
+        let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+        let t_s2 = Instant::now();
+        let _ = land.seaway(start);
+        let s2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+        let t_warm = Instant::now();
+        let _ = land.seaway(dest);
+        let _ = land.seaway(start);
+        let warm_us = t_warm.elapsed().as_secs_f64() * 1_000_000.0;
+        println!("SYNTH land breakdown ({cols}x{rows} base at {res}, {} detail masks at {DETAIL_RES}):", land.detail.len());
+        println!("  base raster      {base_ms:.1} ms");
+        println!("  detail rasters   {detail_ms:.1} ms");
+        println!("  mask_shallows    {sh_ms:.1} ms (1 bathy grid {bcols}x{brows})");
+        println!("  seaway(dest)     {s1_ms:.1} ms (cold)");
+        println!("  seaway(start)    {s2_ms:.1} ms (cold)");
+        println!("  seaway warm      {warm_us:.1} us (both cached)");
+        println!("  cold total       {:.1} ms", base_ms + detail_ms + sh_ms + s1_ms + s2_ms);
+        return;
+    }
     let land = DetailedLand::new(base, detail);
     let (cols, rows, _) = land.base.grid();
     println!("SYNTH: {sea_nm:.0} nm direct; area {:.1}x{:.1} deg", area.width(), area.height());
-    println!("  prepare_land     {} ({cols}x{rows} cells at {res})", ms(t));
+    println!("  prepare_land     {} ({cols}x{rows} cells at {res}, base {base_ms:.0} ms + detail {detail_ms:.0} ms)", ms(t));
 
     // Synthetic 0.25° 7-day (168h, 3h step) WeatherStore with spatially/temporally varying wind, gusts, waves, currents.
     let t = Instant::now();

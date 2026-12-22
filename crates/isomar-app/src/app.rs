@@ -71,6 +71,8 @@ pub struct AppState {
     pub router: RefCell<Option<super::router::RouterPreview>>,
     /// The search being computed, whose fronts the chart shows as they grow.
     pub router_live: RefCell<Option<std::sync::Arc<crate::core::routing::isochrone::Progress>>>,
+    /// Cached router land/depth masks (and their warm `seaway` fields) across repeat runs.
+    pub(crate) land_cache: RefCell<Vec<super::flows::routing::LandCacheEntry>>,
     /// How many weather-route calculations are in progress (forecast, search or preview); the
     /// shells keep their "Compute" button off while it is not zero.
     routing_busy: Cell<u32>,
@@ -145,6 +147,7 @@ impl AppState {
             measure: RefCell::new(None),
             router: RefCell::new(None),
             router_live: RefCell::new(None),
+            land_cache: RefCell::new(Vec::new()),
             routing_busy: Cell::new(0),
             departures: RefCell::new(None),
             perf: RefCell::new(Default::default()),

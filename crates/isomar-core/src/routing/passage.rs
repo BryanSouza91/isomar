@@ -23,6 +23,20 @@ pub fn settings_for_distance(nm: f64) -> Settings {
     Settings { step_minutes, cell_nm, ..Settings::default() }
 }
 
+/// Coarser screening settings for Stage-1 ranking in Best Departure and multi-leg hold/bailout
+/// sweeps: widens heading step to 10° and cell size by 1.5× on passages >= 60 nm without strong
+/// tidal streams, while keeping full resolution on short/tidal passages.
+pub fn coarse_scan_settings(s: &Settings, nm: f64, strong_current: bool) -> Settings {
+    if nm < 60.0 || strong_current || s.step_minutes <= TIDAL_STEP_MINUTES {
+        return s.clone();
+    }
+    Settings {
+        heading_step_deg: s.heading_step_deg.max(10.0),
+        cell_nm: s.cell_nm * 1.5,
+        ..s.clone()
+    }
+}
+
 /// From this length a passage is an ocean crossing: wide fronts, bigger cells.
 const OCEAN_NM: f64 = 1000.0;
 

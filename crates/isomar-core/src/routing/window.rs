@@ -521,6 +521,12 @@ pub fn scan_route_since(
     if departures.is_empty() || legs.is_empty() {
         return Ok(Scan { candidates: Vec::new(), weights: w.clone(), kept: Vec::new() });
     }
+    let total_nm: f64 = legs.iter().map(|l| l.from.distance_nm(&l.to)).sum();
+    let coarse = super::passage::coarse_scan_settings(s, total_nm, s.allow_hold);
+    let refine_top = KEPT_SEARCHES.max(5);
+    let use_two_stage = departures.len() > refine_top && (coarse.heading_step_deg > s.heading_step_deg || coarse.cell_nm > s.cell_nm);
+    let stage1_s = if use_two_stage { &coarse } else { s };
+
     // The cheapest searches so far, by cost; the others are dropped as soon as they are costed.
     let kept: Mutex<Vec<(f64, usize, Arc<isochrone::Exploration>)>> = Mutex::new(Vec::new());
     let keep = |i: usize, cost: f64, ex: isochrone::Exploration| {
@@ -531,17 +537,19 @@ pub fn scan_route_since(
             k.truncate(KEPT_SEARCHES);
         }
     };
-    let candidates: Vec<Candidate> = departures
+    let mut candidates: Vec<Candidate> = departures
         .par_iter()
         .enumerate()
         .map(|(i, &depart)| {
             let result = if progress.cancelled() {
                 Err(Failure::Route(RouteError::Cancelled))
             } else {
-                match super::multileg::explore_route_legs(legs, depart, polar, env, land, s, Some(&progress.runs[i])) {
+                match super::multileg::explore_route_legs(legs, depart, polar, env, land, stage1_s, Some(&progress.runs[i])) {
                     Ok(ex) => {
                         let passage = passage_of(&ex, env, w, earliest);
-                        if let Ok(p) = &passage {
+                        if !use_two_stage
+                            && let Ok(p) = &passage
+                        {
                             keep(i, p.cost, ex);
                         }
                         passage
@@ -555,6 +563,44 @@ pub fn scan_route_since(
         .collect();
     if progress.cancelled() {
         return Err(RouteError::Cancelled);
+    }
+    if use_two_stage {
+        // Stage 2: refine the top candidates at full resolution so the displayed & saved winners
+        // keep 100% full precision.
+        let mut ranked: Vec<(f64, usize)> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.passage().map(|p| (p.cost, i)))
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let top_indices: Vec<usize> = ranked.into_iter().take(refine_top).map(|(_, i)| i).collect();
+        let refined: Vec<(usize, Result<Passage, Failure>)> = top_indices
+            .par_iter()
+            .map(|&i| {
+                let depart = departures[i];
+                let result = if progress.cancelled() {
+                    Err(Failure::Route(RouteError::Cancelled))
+                } else {
+                    match super::multileg::explore_route_legs(legs, depart, polar, env, land, s, Some(&progress.runs[i])) {
+                        Ok(ex) => {
+                            let passage = passage_of(&ex, env, w, earliest);
+                            if let Ok(p) = &passage {
+                                keep(i, p.cost, ex);
+                            }
+                            passage
+                        }
+                        Err(e) => Err(Failure::Route(e)),
+                    }
+                };
+                (i, result)
+            })
+            .collect();
+        if progress.cancelled() {
+            return Err(RouteError::Cancelled);
+        }
+        for (i, result) in refined {
+            candidates[i].result = result;
+        }
     }
     let kept = kept.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|(_, i, ex)| (i, ex)).collect();
     Ok(Scan { candidates, weights: w.clone(), kept })

@@ -483,13 +483,16 @@ fn try_bailouts<'a>(
         let steps = ((max_hold - MIN_BAILOUT_WAIT_H) / HOLD_STEP_H).floor().max(0.0) as usize;
         let waits: Vec<f64> = (0..=steps).map(|k| MIN_BAILOUT_WAIT_H + k as f64 * HOLD_STEP_H).collect();
         let s2 = leg_settings(s, b.pos, leg.to);
+        let coarse_s2 = passage::coarse_scan_settings(&s2, b.pos.distance_nm(&leg.to), s.allow_hold);
+        let use_coarse_bail = waits.len() > 2 && (coarse_s2.heading_step_deg > s2.heading_step_deg || coarse_s2.cell_nm > s2.cell_nm);
+        let screen_s2 = if use_coarse_bail { &coarse_s2 } else { &s2 };
 
         type BailEval = (f64, DateTime<Utc>, Option<(Exploration, Vec<Node>, Measures, Stats, f64)>);
         let evals: Vec<BailEval> = waits
             .par_iter()
             .map(|&wait_h| {
                 let dep_b = arrive_b + Duration::seconds((wait_h * 3600.0).round() as i64);
-                let res = isochrone::explore(b.pos, leg.to, dep_b, polar, env, land, &s2, progress);
+                let res = isochrone::explore(b.pos, leg.to, dep_b, polar, env, land, screen_s2, progress);
                 let eval = match res {
                     Ok(mut ex2) if ex2.arrived.is_some() => {
                         let nodes2 = ex2.arrived.take().expect("checked").nodes;
@@ -509,7 +512,7 @@ fn try_bailouts<'a>(
             return Err(RouteError::Cancelled);
         }
 
-        let Some((wait_h, dep_b, Some((ex2, leg2_nodes, m2, st2, score)))) = evals.into_iter().filter(|e| e.2.is_some()).min_by(|a, b| {
+        let Some((wait_h, dep_b, Some((mut ex2, mut leg2_nodes, mut m2, mut st2, mut score)))) = evals.into_iter().filter(|e| e.2.is_some()).min_by(|a, b| {
             let sa = a.2.as_ref().expect("checked").4;
             let sb = b.2.as_ref().expect("checked").4;
             sa.total_cmp(&sb)
@@ -517,6 +520,20 @@ fn try_bailouts<'a>(
             notes[bi] = "Standby · continuation from bailout did not reach next stop".into();
             continue;
         };
+        if use_coarse_bail
+            && let Ok(mut full_ex2) = isochrone::explore(b.pos, leg.to, dep_b, polar, env, land, &s2, progress)
+            && full_ex2.arrived.is_some()
+        {
+            let nodes2 = full_ex2.arrived.take().expect("checked").nodes;
+            let full_st2 = Stats::of(&nodes2);
+            let full_m2 = window::measure(&nodes2, &full_st2, env, &sea_weights, dep_b);
+            let full_c2 = window::cost(&full_m2, &sea_weights);
+            score = c1 + full_c2 + HOLD_TIEBREAK_PER_H * (wait_h - MIN_BAILOUT_WAIT_H);
+            ex2 = full_ex2;
+            leg2_nodes = nodes2;
+            m2 = full_m2;
+            st2 = full_st2;
+        }
 
         let (cand_sw, cand_wv, cand_tws) = combined_sea_metrics(&st1, &m1, &st2, &m2);
         let (improves, reason) = match direct_metrics {
@@ -823,13 +840,17 @@ pub fn explore_route_legs(
                 let next_s = leg_settings(s, next_from, next_to);
                 let steps = (stop.max_hold_hours / HOLD_STEP_H).floor() as usize;
                 let offsets: Vec<f64> = (0..=steps).map(|k| k as f64 * HOLD_STEP_H).collect();
+                let coarse_next = passage::coarse_scan_settings(&next_s, next_from.distance_nm(&next_to), s.allow_hold);
+                let use_coarse_hold = offsets.len() > 2 && (coarse_next.heading_step_deg > next_s.heading_step_deg || coarse_next.cell_nm > next_s.cell_nm);
+                let screen_next = if use_coarse_hold { &coarse_next } else { &next_s };
 
-                type HoldEval = (f64, DateTime<Utc>, Option<(Exploration, Measures, Stats, f64)>);
-                let evals: Vec<HoldEval> = offsets
+                type HoldCandidate = (Exploration, Measures, Stats, f64);
+                type HoldEval = (f64, DateTime<Utc>, Option<HoldCandidate>);
+                let mut evals: Vec<HoldEval> = offsets
                     .par_iter()
                     .map(|&off| {
                         let cand_dep = base_depart + Duration::seconds((off * 3600.0).round() as i64);
-                        let res = isochrone::explore(next_from, next_to, cand_dep, polar, env, land, &next_s, progress);
+                        let res = isochrone::explore(next_from, next_to, cand_dep, polar, env, land, screen_next, progress);
                         let eval = match res {
                             Ok(nex) if nex.arrived.is_some() => {
                                 let nodes = &nex.arrived.as_ref().expect("checked").nodes;
@@ -843,6 +864,41 @@ pub fn explore_route_legs(
                         (off, cand_dep, eval)
                     })
                     .collect();
+
+                if use_coarse_hold {
+                    // Stage 2: refine the top 2 hold candidates at full resolution so the chosen
+                    // continuation leg is 100% full precision.
+                    let mut ranked: Vec<(f64, usize)> = evals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (_, _, ev))| ev.as_ref().map(|(_, _, _, sc)| (*sc, i)))
+                        .collect();
+                    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let top_ids: Vec<usize> = ranked.into_iter().take(2).map(|(_, i)| i).collect();
+                    let refined: Vec<(usize, Option<HoldCandidate>)> = top_ids
+                        .par_iter()
+                        .map(|&i| {
+                            let (off, cand_dep) = (evals[i].0, evals[i].1);
+                            let res = isochrone::explore(next_from, next_to, cand_dep, polar, env, land, &next_s, progress);
+                            let eval = match res {
+                                Ok(nex) if nex.arrived.is_some() => {
+                                    let nodes = &nex.arrived.as_ref().expect("checked").nodes;
+                                    let st = Stats::of(nodes);
+                                    let m = window::measure(nodes, &st, env, &weights, base_depart);
+                                    let score = window::cost(&m, &weights) + HOLD_TIEBREAK_PER_H * off;
+                                    Some((nex, m, st, score))
+                                }
+                                _ => None,
+                            };
+                            (i, eval)
+                        })
+                        .collect();
+                    for (i, ev) in refined {
+                        if ev.is_some() {
+                            evals[i].2 = ev;
+                        }
+                    }
+                }
 
                 let base_metrics = evals[0].2.as_ref().map(|(_, m, st, _)| (m, st));
                 let best = evals

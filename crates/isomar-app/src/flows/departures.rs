@@ -404,7 +404,7 @@ async fn find(app: &Rc<AppState>, req: WindowRequest, job: &Rc<JobHandle>) {
     settings.weights = Some(req.prefs.weights.clone());
     job.detail(&gettext("Preparing the land"));
     let (land, missing_tiles) = routing::prepare_land(app, start, dest, &extra_detail, area, sea_nm, &path, req.cached_only).await;
-    let search = Rc::new(Search { source: models[0], start, dest, legs, polar, settings, area, land: Arc::new(land) });
+    let search = Rc::new(Search { source: models[0], start, dest, legs, polar, settings, area, land });
 
     // One scan a model, of the same departures, one after the other (each uses every core).
     let progress: Vec<Arc<ScanProgress>> = models.iter().map(|_| Arc::new(ScanProgress::new(deps.len()))).collect();
