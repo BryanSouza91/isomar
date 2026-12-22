@@ -6,6 +6,7 @@ pub mod download;
 pub mod grib;
 pub mod gribwrite;
 pub mod model;
+pub mod openmeteo;
 pub mod planner;
 pub mod source;
 pub mod store;

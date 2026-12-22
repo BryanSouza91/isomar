@@ -105,6 +105,8 @@ pub enum Model {
     IfsWave,
     Aifs,
     AifsWave,
+    IconGlobal,
+    Gdps,
     IconEu,
     /// NOAA's ensemble, 31 runs of GFS from slightly different starts: not a forecast to show, but the
     /// spread of what may happen (`routing::ensemble`).
@@ -112,7 +114,7 @@ pub enum Model {
 }
 
 impl Model {
-    pub const ALL: [Model; 8] = [Model::Gfs, Model::GfsWave, Model::Ifs, Model::IfsWave, Model::Aifs, Model::AifsWave, Model::IconEu, Model::Gefs];
+    pub const ALL: [Model; 10] = [Model::Gfs, Model::GfsWave, Model::Ifs, Model::IfsWave, Model::Aifs, Model::AifsWave, Model::IconGlobal, Model::Gdps, Model::IconEu, Model::Gefs];
 
     /// Also the name of its folder in the cache.
     pub fn id(self) -> &'static str {
@@ -123,6 +125,8 @@ impl Model {
             Model::IfsWave => "ifswave",
             Model::Aifs => "aifs",
             Model::AifsWave => "aifswave",
+            Model::IconGlobal => "iconglobal",
+            Model::Gdps => "gdps",
             Model::IconEu => "iconeu",
             Model::Gefs => "gefs",
         }
@@ -140,6 +144,8 @@ impl Model {
             Model::IfsWave => "ECMWF IFS waves 0.25°",
             Model::Aifs => "ECMWF AIFS 0.25°",
             Model::AifsWave => "ECMWF AIFS waves 0.25°",
+            Model::IconGlobal => "DWD ICON Global",
+            Model::Gdps => "ECCC GEM / GDPS 0.15°",
             Model::IconEu => "DWD ICON-EU 0.0625°",
             Model::Gefs => "NOAA GEFS 0.5° ensemble",
         }
@@ -151,6 +157,8 @@ impl Model {
             Model::Gfs | Model::GfsWave | Model::Gefs => Source::Gfs,
             Model::Ifs | Model::IfsWave => Source::Ifs,
             Model::Aifs | Model::AifsWave => Source::Aifs,
+            Model::IconGlobal => Source::IconGlobal,
+            Model::Gdps => Source::Gdps,
             Model::IconEu => Source::IconEu,
         }
     }
@@ -422,7 +430,7 @@ fn ecmwf_job(source: Source, run: DateTime<Utc>, fhour: u32, groups: &[Group], a
         (Source::Ifs, true) => (Model::IfsWave, "ifs"),
         (Source::Aifs, false) => (Model::Aifs, "aifs-single"),
         (Source::Aifs, true) => (Model::AifsWave, "aifs-single"),
-        (Source::Gfs | Source::IconEu, _) => return None,
+        (Source::Gfs | Source::IconGlobal | Source::Gdps | Source::IconEu, _) => return None,
     };
     let stream = if waves { "wave" } else { "oper" };
     let base = format!("{ECMWF}/{}/{}z/{dir}/0p25/{stream}/{}0000-{fhour}h-{stream}-fc", run.format("%Y%m%d"), run.format("%H"), run.format("%Y%m%d%H"));
@@ -548,8 +556,101 @@ pub fn plan(req: &Request, run: DateTime<Utc>, now: DateTime<Utc>) -> Plan {
     match req.source {
         Source::Gfs => plan_gfs(req, run, now),
         Source::Ifs | Source::Aifs => plan_ecmwf(req, run, now),
+        Source::IconGlobal => plan_openmeteo(req, run, now),
+        Source::Gdps => plan_gdps(req, run, now),
         Source::IconEu => plan_dwd(req, run, now),
     }
+}
+
+const ECCC_GDPS: &str = "https://dd.weather.gc.ca";
+
+/// Environment Canada GDPS 15 km (0.15° global regular lat-lon) fields per group.
+fn gdps_fields(g: Group) -> &'static [(&'static str, Param, u64)] {
+    match g {
+        Group::Wind => &[("UGRD_AGL-10m", Param::WindU, 1_150_000), ("VGRD_AGL-10m", Param::WindV, 1_150_000)],
+        Group::Pressure => &[("PRMSL_MSL", Param::Pressure, 950_000)],
+        Group::Temperature => &[("TMP_AGL-2m", Param::Temperature, 950_000)],
+        Group::Cloud => &[("TCDC_Sfc", Param::CloudCover, 850_000)],
+        Group::Gust | Group::Waves | Group::Current => &[],
+    }
+}
+
+fn plan_gdps(req: &Request, run: DateTime<Utc>, now: DateTime<Utc>) -> Plan {
+    let source = req.source;
+    let unavailable: Vec<Group> = req.groups.iter().copied().filter(|g| !source.has(*g)).collect();
+    let area = req.area.snapped(source.res());
+    let fields: Vec<&(&str, Param, u64)> = req.groups.iter().flat_map(|g| gdps_fields(*g)).collect();
+    let (ymd, hh) = (run.format("%Y%m%d").to_string(), run.format("%H").to_string());
+    let key = format!("gdps {} {} {} {} {}", fields.iter().map(|f| f.0).collect::<Vec<_>>().join(","), area.south, area.west, area.north, area.east);
+    let jobs: Vec<Job> = if fields.is_empty() {
+        Vec::new()
+    } else {
+        hours_of(source, run, now, req.horizon_hours, req.step_hours)
+            .into_iter()
+            .map(|h| {
+                let urls: Vec<String> = fields
+                    .iter()
+                    .map(|(var, _, _)| format!("{ECCC_GDPS}/{ymd}/WXO-DD/model_gdps/15km/{hh}/{h:03}/{ymd}T{hh}Z_MSC_GDPS_{var}_LatLon0.15_PT{h:03}H.grib2"))
+                    .collect();
+                Job {
+                    model: Model::Gdps,
+                    run,
+                    fhour: h,
+                    url: urls[0].clone(),
+                    cache_name: format!("gdps_{ymd}{hh}_f{h:03}_{:08x}.grib2", fnv(&key)),
+                    est_bytes: fields.iter().map(|f| f.2).sum(),
+                    params: fields.iter().map(|f| f.1).collect(),
+                    valid: run + Duration::hours(h as i64),
+                    fetch: Fetch::Files { urls, crop: area },
+                    fallback: None,
+                    member: None,
+                }
+            })
+            .collect()
+    };
+    let est_bytes: u64 = jobs.iter().map(|j| j.est_bytes).sum();
+    let description = if jobs.is_empty() {
+        String::new()
+    } else {
+        format!("{}, run {}Z, {} steps", Model::Gdps.label(), run.format("%Y-%m-%d %H"), jobs.len())
+    };
+    Plan { run, jobs, est_bytes, description, unavailable }
+}
+
+/// Plans an Open-Meteo backed request (such as DWD ICON Global) for size/batch estimation.
+fn plan_openmeteo(req: &Request, run: DateTime<Utc>, now: DateTime<Utc>) -> Plan {
+    let source = req.source;
+    let unavailable: Vec<Group> = req.groups.iter().copied().filter(|g| !source.has(*g)).collect();
+    let params: Vec<Param> = req
+        .groups
+        .iter()
+        .filter(|g| source.has(**g))
+        .flat_map(|g| g.params().iter().copied())
+        .collect();
+    if params.is_empty() || !req.area.is_valid() {
+        return Plan { run, jobs: Vec::new(), est_bytes: 0, description: String::new(), unavailable };
+    }
+    let hours = hours_of(source, run, now, req.horizon_hours, req.step_hours);
+    let (ncols, nrows, batches) = super::openmeteo::grid_estimate(&req.area);
+    let est_per_batch = (ncols * nrows / batches.max(1)) as u64 * hours.len() as u64 * params.len() as u64 * 8;
+    let jobs: Vec<Job> = (0..batches)
+        .map(|bi| Job {
+            model: Model::IconGlobal,
+            run,
+            fhour: hours.last().copied().unwrap_or(0),
+            url: format!("https://api.open-meteo.com/v1/forecast#batch={bi}"),
+            cache_name: format!("iconglobal_{}_b{bi:02}.grib2", run.format("%Y%m%d%H")),
+            est_bytes: est_per_batch.max(4_096),
+            params: params.clone(),
+            valid: run + Duration::hours(hours.last().copied().unwrap_or(0) as i64),
+            fetch: Fetch::Whole,
+            fallback: None,
+            member: None,
+        })
+        .collect();
+    let est_bytes = jobs.iter().map(|j| j.est_bytes).sum();
+    let description = format!("{}, run {}Z, {}×{} grid ({} batches)", Model::IconGlobal.label(), run.format("%Y-%m-%d %H"), ncols, nrows, batches);
+    Plan { run, jobs, est_bytes, description, unavailable }
 }
 
 const DWD: &str = "https://opendata.dwd.de/weather/nwp/icon-eu/grib";
@@ -930,6 +1031,28 @@ mod tests {
         assert!(a.south <= raw.south && a.north >= raw.north && a.west <= raw.west && a.east >= raw.east);
         assert!(a.north - raw.north < 2.0 && raw.south - a.south < 2.0);
         assert_eq!(Area::new(-89.0, 179.0, 89.0, 181.0).outward(2.0).north, 90.0);
+    }
+
+    #[test]
+    fn gdps_and_icon_global_plan_cleanly() {
+        let now = t(26, 12, 0);
+        let area = Area::new(20.0, -112.0, 26.0, -104.0);
+        let gdps_req = Request { source: Source::Gdps, area, groups: vec![Group::Wind, Group::Pressure], horizon_hours: 48, step_hours: 3 };
+        let run = Source::Gdps.candidate_runs(now)[0];
+        let p = plan(&gdps_req, run, now);
+        assert!(!p.jobs.is_empty());
+        assert!(p.jobs[0].url.contains("dd.weather.gc.ca") && p.jobs[0].url.contains("MSC_GDPS_UGRD_AGL-10m_LatLon0.15"));
+        assert!(matches!(p.jobs[0].fetch, Fetch::Files { .. }));
+
+        let icon_req = Request { source: Source::IconGlobal, area, groups: vec![Group::Wind, Group::Gust, Group::Pressure], horizon_hours: 72, step_hours: 3 };
+        let irun = Source::IconGlobal.candidate_runs(now)[0];
+        let ip = plan(&icon_req, irun, now);
+        assert!(!ip.jobs.is_empty());
+        assert!(ip.description.contains("DWD ICON Global"));
+        assert_eq!(Source::IconGlobal.open_meteo_model(), Some("icon_global"));
+        assert_eq!(Source::Gdps.open_meteo_model(), Some("gem_global"));
+        assert!(Source::IconGlobal.uses_open_meteo_primary());
+        assert!(!Source::Gdps.uses_open_meteo_primary());
     }
 
     fn biscay() -> Request {

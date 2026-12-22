@@ -116,9 +116,40 @@ pub fn explain(e: &DlError) -> String {
 
 /// The blocking part: asks the server for `req`, run by run, and reads the fields. The newest run is
 /// published an hour at a time, so the hours it does not have yet come from the run before (and so
-/// on), not the whole forecast again. `progress` hears of each step.
+/// on), not the whole forecast again. For Open-Meteo primary models (DWD ICON Global) it queries
+/// Open-Meteo directly; for GRIB models (GFS, ECMWF IFS, GDPS, ICON-EU) it falls back automatically
+/// to Open-Meteo if the primary GRIB server fails or throttles.
 pub fn fetch_fields(req: &Request, cancel: &Arc<AtomicBool>, progress: &(dyn Fn(Progress) + Sync)) -> Result<Vec<Field>, DlError> {
-        let cache = Cache::new(&datadir::cache_dir());
+    let cache = Cache::new(&datadir::cache_dir());
+    if req.source.uses_open_meteo_primary() {
+        let fields = crate::core::weather::openmeteo::fetch(req, &cache, cancel, progress)?;
+        cache.prune(8);
+        return Ok(fields);
+    }
+    match fetch_grib_fields(req, &cache, cancel, progress) {
+        Ok(fields) => {
+            cache.prune(8);
+            Ok(fields)
+        }
+        Err(e @ (DlError::Cancelled | DlError::Io(_))) => Err(e),
+        Err(e) if req.source.open_meteo_model().is_some() && !cancel.load(Ordering::Relaxed) => {
+            isomar_core::log!("weather: {} GRIB download failed ({e}), falling back to Open-Meteo", req.source.label());
+            match crate::core::weather::openmeteo::fetch(req, &cache, cancel, progress) {
+                Ok(fields) => {
+                    cache.prune(8);
+                    Ok(fields)
+                }
+                Err(fallback_err) => {
+                    isomar_core::log!("weather: Open-Meteo fallback for {} also failed: {fallback_err}", req.source.label());
+                    Err(e)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn fetch_grib_fields(req: &Request, cache: &Cache, cancel: &Arc<AtomicBool>, progress: &(dyn Fn(Progress) + Sync)) -> Result<Vec<Field>, DlError> {
         let now = Utc::now();
         let mut fields = Vec::new();
         // The steps still to find, after the first run tried: those it has not published yet, and
@@ -141,7 +172,7 @@ pub fn fetch_fields(req: &Request, cancel: &Arc<AtomicBool>, progress: &(dyn Fn(
                 break;
             }
             isomar_core::log!("weather: trying the {run} run for {} files", p.jobs.len());
-            let got = fetch_plan(&p, &cache, cancel, progress).inspect_err(|e| isomar_core::log!("weather: download failed: {e}"))?;
+            let got = fetch_plan(&p, cache, cancel, progress).inspect_err(|e| isomar_core::log!("weather: download failed: {e}"))?;
             for path in &got.paths {
                 let data = std::fs::read(path).map_err(|e| DlError::Io(e.to_string()))?;
                 fields.extend(read_fields(&data).map_err(|e| DlError::Io(e.to_string()))?);
@@ -171,7 +202,6 @@ pub fn fetch_fields(req: &Request, cancel: &Arc<AtomicBool>, progress: &(dyn Fn(
         if let Some(w) = wanted.filter(|w| !w.is_empty()) {
             isomar_core::log!("weather: {} steps were in no run; the forecast has gaps or ends early", w.len());
         }
-        cache.prune(8);
         Ok(fields)
 }
 
@@ -234,9 +264,11 @@ pub fn model_choices(app: &AppState) -> Vec<ModelChoice> {
         .into_iter()
         .map(|s| {
             let about = match s {
-                Source::Gfs => gettext("NOAA, 0.25°, to 16 days. Small downloads: the server cuts out the area."),
-                Source::Ifs => gettext("ECMWF, 0.25°, to 15 days. Usually the most accurate, but the whole globe is downloaded for each step: tens of megabytes."),
+                Source::Gfs => gettext("NOAA, 0.25°, to 16 days. Small downloads cropped on the server; falls back to Open-Meteo if NOMADS is unavailable."),
+                Source::Ifs => gettext("ECMWF, 0.25°, to 15 days. Usually the most accurate; whole-globe GRIBs cropped locally, with Open-Meteo fallback."),
                 Source::Aifs => gettext("ECMWF's AI model, 0.25°, every 6 hours, to 15 days. No gusts. Whole-globe downloads, a little smaller."),
+                Source::IconGlobal => gettext("DWD's global model (~13 km), to 7.5 days, served cropped via Open-Meteo for fast, small downloads worldwide."),
+                Source::Gdps => gettext("Environment Canada's global GEM/GDPS model, 0.15°, 00/12 UTC runs to 10 days, with Open-Meteo fallback."),
                 Source::IconEu => gettext("DWD's regional model, about 7 km, Europe and the Mediterranean only, to 5 days: the coast's effect on the wind. Routes on it go on with GFS outside its area and after it ends; downloads cover all of Europe."),
             };
             let store = w.store_of(s);

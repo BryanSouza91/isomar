@@ -26,6 +26,10 @@ impl Cache {
         self.root.join(j.model.id()).join(j.run.format("%Y%m%d%H").to_string()).join(&j.cache_name)
     }
 
+    pub fn custom_path(&self, model: Model, run: DateTime<Utc>, name: &str) -> PathBuf {
+        self.root.join(model.id()).join(run.format("%Y%m%d%H").to_string()).join(name)
+    }
+
     /// Every cached GRIB file, with the run it belongs to, oldest run first.
     pub fn files(&self) -> Vec<(DateTime<Utc>, PathBuf)> {
         let mut out = Vec::new();

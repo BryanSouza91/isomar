@@ -23,19 +23,26 @@ pub enum Source {
     Gfs,
     Ifs,
     Aifs,
+    /// DWD ICON Global (~13 km, via Open-Meteo regridded regular lat/lon).
+    #[serde(rename = "iconglobal")]
+    IconGlobal,
+    /// Environment Canada GEM / GDPS (0.15° global, 00Z/12Z to 240 h).
+    Gdps,
     /// Named as `id` says, in settings too.
     #[serde(rename = "iconeu")]
     IconEu,
 }
 
 impl Source {
-    pub const ALL: [Source; 4] = [Source::Gfs, Source::Ifs, Source::Aifs, Source::IconEu];
+    pub const ALL: [Source; 6] = [Source::Gfs, Source::Ifs, Source::Aifs, Source::IconGlobal, Source::Gdps, Source::IconEu];
 
     pub fn id(self) -> &'static str {
         match self {
             Source::Gfs => "gfs",
             Source::Ifs => "ifs",
             Source::Aifs => "aifs",
+            Source::IconGlobal => "iconglobal",
+            Source::Gdps => "gdps",
             Source::IconEu => "iconeu",
         }
     }
@@ -50,6 +57,8 @@ impl Source {
             Source::Gfs => "GFS",
             Source::Ifs => "ECMWF IFS",
             Source::Aifs => "ECMWF AIFS",
+            Source::IconGlobal => "DWD ICON Global",
+            Source::Gdps => "GEM / GDPS",
             Source::IconEu => "DWD ICON-EU",
         }
     }
@@ -59,13 +68,38 @@ impl Source {
         match self {
             Source::Gfs => "NOAA GFS",
             Source::Ifs | Source::Aifs => "ECMWF (CC BY 4.0)",
+            Source::IconGlobal => "DWD ICON via Open-Meteo",
+            Source::Gdps => "Environment Canada GDPS",
             Source::IconEu => "Deutscher Wetterdienst",
         }
     }
 
     /// Grid spacing, degrees.
     pub fn res(self) -> f64 {
-        if self == Source::IconEu { 0.0625 } else { 0.25 }
+        match self {
+            Source::IconEu => 0.0625,
+            Source::Gdps => 0.15,
+            _ => 0.25,
+        }
+    }
+
+    /// Open-Meteo `models=` identifier when this source is available through Open-Meteo (either as
+    /// its primary backend or as a lightweight fallback when GRIB servers fail/throttle).
+    pub fn open_meteo_model(self) -> Option<&'static str> {
+        match self {
+            Source::Gfs => Some("gfs_global"),
+            Source::Ifs => Some("ecmwf_ifs025"),
+            Source::Aifs => None,
+            Source::IconGlobal => Some("icon_global"),
+            Source::Gdps => Some("gem_global"),
+            Source::IconEu => Some("icon_eu"),
+        }
+    }
+
+    /// Whether this source fetches directly from Open-Meteo (DWD ICON Global native GRIB2 is on an
+    /// unstructured icosahedral grid, so Open-Meteo serves it regridded and cropped to the region).
+    pub fn uses_open_meteo_primary(self) -> bool {
+        self == Source::IconGlobal
     }
 
     /// The model a regional one is set in: its wind outside the regional model's area and after it ends.
@@ -89,12 +123,12 @@ impl Source {
     /// The server cuts out the area asked for; otherwise whole-globe fields are downloaded and
     /// cropped here.
     pub fn crops_on_server(self) -> bool {
-        self == Source::Gfs
+        matches!(self, Source::Gfs | Source::IconGlobal)
     }
 
     /// Hours between runs.
     fn cycle_hours(self) -> i64 {
-        6
+        if self == Source::Gdps { 12 } else { 6 }
     }
 
     /// How long after its nominal time a run is offered: by then its first steps are out. A run asked
@@ -106,7 +140,9 @@ impl Source {
             // (the 00 UTC run's first steps around 07:00); AIFS as soon as it has run, about 5 h.
             Source::Ifs => Duration::minutes(420),
             Source::Aifs => Duration::minutes(300),
-            // DWD has the whole run out within four hours.
+            // DWD ICON Global & ICON-EU are out within ~4-5 hours; ECCC GDPS within ~4.5 hours.
+            Source::IconGlobal => Duration::minutes(300),
+            Source::Gdps => Duration::minutes(270),
             Source::IconEu => Duration::minutes(240),
         }
     }
@@ -128,6 +164,9 @@ impl Source {
             Source::Ifs if main => (0..=144).step_by(3).chain((150..=360).step_by(6)).collect(),
             Source::Ifs => (0..=144).step_by(3).collect(),
             Source::Aifs => (0..=360).step_by(6).collect(),
+            Source::IconGlobal if main => (0..=78).chain((81..=180).step_by(3)).collect(),
+            Source::IconGlobal => (0..=78).chain((81..=120).step_by(3)).collect(),
+            Source::Gdps => (0..=240).step_by(3).collect(),
             Source::IconEu => (0..=78).chain((81..=120).step_by(3)).collect(),
         }
     }
@@ -137,6 +176,8 @@ impl Source {
         match self {
             Source::Gfs => 384,
             Source::Ifs | Source::Aifs => 360,
+            Source::IconGlobal => 180,
+            Source::Gdps => 240,
             Source::IconEu => 120,
         }
     }
@@ -147,6 +188,8 @@ impl Source {
             Source::Gfs => &[Group::Wind, Group::Gust, Group::Pressure, Group::Waves, Group::Temperature, Group::Cloud],
             Source::Ifs => &[Group::Wind, Group::Gust, Group::Pressure, Group::Waves, Group::Temperature],
             Source::Aifs => &[Group::Wind, Group::Pressure, Group::Waves, Group::Temperature],
+            Source::IconGlobal => &[Group::Wind, Group::Gust, Group::Pressure, Group::Temperature, Group::Cloud],
+            Source::Gdps => &[Group::Wind, Group::Pressure, Group::Temperature, Group::Cloud],
             Source::IconEu => &[Group::Wind, Group::Gust, Group::Pressure, Group::Temperature, Group::Cloud],
         }
     }
